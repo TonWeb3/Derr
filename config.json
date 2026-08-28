@@ -1,0 +1,30 @@
+{
+  "mode": "demo",
+  "deriv": {
+    "app_id": "33LuGFJlOlfbqzHVZLFCi",
+    "token": "pat_b7ec71179e3e627146c2e14d05a677747432720bce15478b8d47313998872175"
+  },
+  "trading": {
+    "symbol": "R_100",
+    "currency": "USD",
+    "timeframe_minutes": 5,
+    "poll_interval_ms": 1000,
+    "risk_type": "percent",
+    "risk_value": 10
+  },
+  "breakout": {
+    "pct_step": 1,
+    "levels": 5,
+    "min_samples": 30,
+    "highest_payout": false,
+    "enter_both": false
+  },
+  "supported_symbols": [
+    "R_100",
+    "R_75"
+  ],
+  "supported_timeframes": [
+    5,
+    15
+  ]
+}

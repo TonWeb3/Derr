@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Deriv — Touch/No Touch</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+    <style>
+        [x-cloak] { display: none !important; }
+        .font-mono { font-family: 'ui-monospace','SFMono-Regular','Menlo','Consolas',monospace; }
+    </style>
+</head>
+<body class="bg-[#06171d] text-slate-100 min-h-screen p-4 sm:p-8" x-data="app()" x-cloak>
+  <div class="max-w-6xl mx-auto">
+    <header class="flex flex-col sm:flex-row justify-between items-center mb-6 gap-4">
+      <h1 class="text-2xl sm:text-3xl font-bold text-cyan-300">
+        Touch/No Touch <span class="text-slate-500 text-lg" x-text="'· ' + (data.trading_state?.symbol || 'R_100') + ' · ' + (data.trading_state?.timeframe_minutes||'') + 'm'"></span>
+      </h1>
+      <div class="flex flex-wrap gap-2 sm:gap-4 items-center">
+        <div class="flex items-center text-[10px] sm:text-xs gap-2">
+          <div class="flex items-center"><div :class="data.prices?.spot ? 'bg-green-500':'bg-red-500'" class="w-2 h-2 rounded-full mr-1"></div><span class="text-slate-400">Deriv WS</span></div>
+          <div class="flex items-center"><div :class="data.trading_state?.authorized ? 'bg-green-500':'bg-slate-600'" class="w-2 h-2 rounded-full mr-1"></div><span class="text-slate-400">Auth</span></div>
+        </div>
+        <div class="flex flex-col items-end leading-tight">
+          <span class="text-[9px] text-slate-500 uppercase tracking-wider" x-text="(data.trading_state?.mode || 'demo') + ' balance'"></span>
+          <span class="text-base sm:text-xl font-bold font-mono" :class="data.trading_state?.is_virtual ? 'text-amber-400':'text-emerald-400'"
+                x-text="data.trading_state?.balance != null ? (data.trading_state.currency||'USD')+' '+Number(data.trading_state.balance).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}) : '—'"></span>
+        </div>
+        <button @click="running ? stopBot() : startBot()" :disabled="botBusy"
+                class="px-4 sm:px-5 py-2 rounded-lg font-bold uppercase text-[10px] sm:text-xs transition disabled:opacity-60"
+                :class="running ? 'bg-red-600 hover:bg-red-500':'bg-green-600 hover:bg-green-500'"
+                x-text="botBusy ? '…' : (running ? '■ Stop' : '▶ Start')"></button>
+        <a href="/settings" class="text-slate-400 hover:text-white p-2">⚙</a>
+        <span :class="data.trading_state?.mode === 'live' ? 'bg-red-700':'bg-amber-600'" class="px-3 py-1 rounded-full font-bold uppercase text-[10px]" x-text="data.trading_state?.mode || 'demo'"></span>
+      </div>
+    </header>
+
+    <div x-show="data.trading_state && !data.trading_state.can_trade" class="mb-4 p-3 rounded-lg bg-amber-900/40 border border-amber-700 text-amber-200 text-xs">
+      Trading disabled — <span x-text="guardText()"></span>. Data + breakout stats still run.
+    </div>
+
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
+      <div class="bg-[#0c2a33] p-5 rounded-lg border-l-4 border-cyan-500">
+        <p class="text-slate-400 text-xs uppercase" x-text="(data.trading_state?.symbol||'R_100')+' spot'"></p>
+        <h2 class="text-2xl font-mono" x-text="data.prices?.spot != null ? Number(data.prices.spot).toFixed(3) : '—'"></h2>
+      </div>
+      <div class="bg-[#0c2a33] p-5 rounded-lg border-l-4 border-sky-500">
+        <p class="text-slate-400 text-xs uppercase">Previous candle</p>
+        <h2 class="text-2xl font-mono" :class="hc(data.breakout?.color)" x-text="data.breakout?.color ? data.breakout.color.toUpperCase() : '—'"></h2>
+        <p class="text-[10px] mt-1 text-slate-500" x-text="data.breakout?.prev_bar ? ('H '+Number(data.breakout.prev_bar.high).toFixed(3)+' · L '+Number(data.breakout.prev_bar.low).toFixed(3)) : '—'"></p>
+      </div>
+      <div class="bg-[#0c2a33] p-5 rounded-lg border-l-4 border-purple-500">
+        <p class="text-slate-400 text-xs uppercase">Time remaining (expiry)</p>
+        <h2 class="text-2xl font-mono" x-text="fmt(data.timing?.remainingMinutes)"></h2>
+      </div>
+    </div>
+
+    <div class="bg-[#0c2a33] p-6 rounded-lg mb-6 text-center border-t-2 border-cyan-400">
+      <p class="text-slate-400 uppercase tracking-widest mb-3 text-xs" x-text="entryModeLabel()"></p>
+      <div class="text-3xl sm:text-5xl font-black mb-1"
+           :class="entrySignal() ? (entrySignal().type==='ONETOUCH'?'text-green-500':'text-red-500') : 'text-slate-600'">
+        <span x-text="entrySignal() ? (entrySignal().type==='ONETOUCH'?'TOUCH ↕':'NO TOUCH ⊘') + ' L'+entrySignal().level+' '+entrySignal().side.toUpperCase() : 'NO SIGNAL'"></span>
+      </div>
+      <p class="text-[10px] uppercase text-slate-400 font-bold" x-text="data.breakout?.reason || '—'"></p>
+      <p class="text-[10px] text-slate-500 mt-1" x-show="data.breakout?.enter_both">Enter-both mode: both zones are traded when priced, regardless of probability or payout.</p>
+      <p class="text-[10px] text-slate-500 mt-1" x-show="!data.breakout?.enter_both && data.breakout?.highest_payout">Highest-payout mode: entering whichever zone currently pays more.</p>
+      <p class="text-[10px] text-slate-500 mt-1" x-show="!data.breakout?.enter_both && !data.breakout?.highest_payout">Default mode: always entering the touch zone (highest probability), regardless of payout.</p>
+      <p class="text-[10px] text-slate-500 mt-1">Sample size: <span x-text="data.breakout?.sample_count ?? '—'"></span> / min <span x-text="data.breakout?.min_samples ?? '—'"></span> bars of the current colour regime.</p>
+    </div>
+
+    <div class="bg-[#0c2a33] rounded-lg mb-6 overflow-hidden border border-[#1a4d5a]">
+      <div class="grid grid-cols-3 divide-x divide-[#1a4d5a]">
+        <div class="p-4 text-center" title="Number of times the touch-zone pick (the higher-probability side) has been reached">
+          <p class="text-[10px] uppercase tracking-widest text-slate-500 mb-1">Win</p>
+          <p class="text-2xl font-mono font-bold text-green-400" x-text="data.breakout?.backtest?.wins ?? '—'"></p>
+        </div>
+        <div class="p-4 text-center" title="Number of times the touch-zone pick has failed to be reached">
+          <p class="text-[10px] uppercase tracking-widest text-slate-500 mb-1">Loss</p>
+          <p class="text-2xl font-mono font-bold text-red-400" x-text="data.breakout?.backtest?.losses ?? '—'"></p>
+        </div>
+        <div class="p-4 text-center" title="Win / (Win + Loss) — the touch-zone pick's historical hit rate">
+          <p class="text-[10px] uppercase tracking-widest text-slate-500 mb-1">Profitability</p>
+          <p class="text-2xl font-mono font-bold text-slate-100" x-text="data.breakout?.backtest?.profitability!=null ? data.breakout.backtest.profitability+'%' : '—'"></p>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
+      <div class="bg-[#0c2a33] p-5 rounded-lg">
+        <h3 class="text-lg font-bold mb-4 border-b border-[#1a4d5a] pb-2">Touch zone <span class="text-slate-500 text-xs font-normal">(highest %)</span></h3>
+        <template x-if="data.breakout?.touch">
+          <div class="space-y-2 text-sm">
+            <p x-show="!data.breakout.touch.priced" class="text-[10px] text-amber-500 italic">Not currently priceable (barrier too close to spot or Deriv rejected it).</p>
+            <div class="flex justify-between"><span class="text-slate-400">Level / side</span><span class="font-mono text-green-400" x-text="'L'+data.breakout.touch.level+' '+data.breakout.touch.side.toUpperCase()"></span></div>
+            <div class="flex justify-between"><span class="text-slate-400">Historical %</span><span class="font-mono" x-text="(data.breakout.touch.hist_prob*100).toFixed(1)+'%'"></span></div>
+            <div class="flex justify-between"><span class="text-slate-400">Price (<span x-text="hl(data.breakout.touch.side)"></span>)</span><span class="font-mono" x-text="Number(data.breakout.touch.target).toFixed(3)"></span></div>
+            <div class="flex justify-between"><span class="text-slate-400">Barrier</span><span class="font-mono" x-text="data.breakout.touch.barrier||'—'"></span></div>
+            <div class="flex justify-between"><span class="text-slate-400">Deriv implied</span><span class="font-mono" x-text="data.breakout.touch.implied!=null ? (data.breakout.touch.implied*100).toFixed(0)+'¢' : '—'"></span></div>
+            <div class="flex justify-between"><span class="text-slate-400">Payout ($)</span><span class="font-mono text-green-400" x-text="data.breakout.touch.payout!=null ? '$'+Number(data.breakout.touch.payout).toFixed(2) : '—'"></span></div>
+          </div>
+        </template>
+        <p x-show="!data.breakout?.touch" class="text-slate-600 italic text-sm">Waiting for the previous candle…</p>
+      </div>
+      <div class="bg-[#0c2a33] p-5 rounded-lg">
+        <h3 class="text-lg font-bold mb-4 border-b border-[#1a4d5a] pb-2">No-touch zone <span class="text-slate-500 text-xs font-normal">(lowest %)</span></h3>
+        <template x-if="data.breakout?.notouch">
+          <div class="space-y-2 text-sm">
+            <p x-show="!data.breakout.notouch.priced" class="text-[10px] text-amber-500 italic">Not currently priceable (barrier too close to spot or Deriv rejected it).</p>
+            <div class="flex justify-between"><span class="text-slate-400">Level / side</span><span class="font-mono text-red-400" x-text="'L'+data.breakout.notouch.level+' '+data.breakout.notouch.side.toUpperCase()"></span></div>
+            <div class="flex justify-between"><span class="text-slate-400">Historical %</span><span class="font-mono" x-text="(data.breakout.notouch.hist_prob*100).toFixed(1)+'%'"></span></div>
+            <div class="flex justify-between"><span class="text-slate-400">Price (<span x-text="hl(data.breakout.notouch.side)"></span>)</span><span class="font-mono" x-text="Number(data.breakout.notouch.target).toFixed(3)"></span></div>
+            <div class="flex justify-between"><span class="text-slate-400">Barrier</span><span class="font-mono" x-text="data.breakout.notouch.barrier||'—'"></span></div>
+            <div class="flex justify-between"><span class="text-slate-400">Deriv implied</span><span class="font-mono" x-text="data.breakout.notouch.implied!=null ? (data.breakout.notouch.implied*100).toFixed(0)+'¢' : '—'"></span></div>
+            <div class="flex justify-between"><span class="text-slate-400">Payout ($)</span><span class="font-mono text-red-400" x-text="data.breakout.notouch.payout!=null ? '$'+Number(data.breakout.notouch.payout).toFixed(2) : '—'"></span></div>
+          </div>
+        </template>
+        <p x-show="!data.breakout?.notouch" class="text-slate-600 italic text-sm">Waiting for the previous candle…</p>
+      </div>
+    </div>
+
+    <div class="bg-[#0c2a33] p-5 rounded-lg mb-6">
+      <h3 class="text-lg font-bold mb-4 border-b border-[#1a4d5a] pb-2">Level 0 <span class="text-slate-500 text-xs font-normal">(real % — highlighted cell is the one actually traded)</span></h3>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-xs sm:text-sm min-w-[420px]">
+          <thead><tr class="text-slate-500 uppercase"><th class="px-3 py-2">Level</th><th class="px-3 py-2">H price</th><th class="px-3 py-2">H %</th><th class="px-3 py-2">L price</th><th class="px-3 py-2">L %</th></tr></thead>
+          <tbody>
+            <template x-for="l in (data.breakout?.levels||[])" :key="l.level">
+              <tr class="border-t border-[#1a4d5a]">
+                <td class="px-3 py-2 font-mono">L<span x-text="l.level"></span></td>
+                <td class="px-3 py-2 font-mono" x-text="Number(l.up_target).toFixed(3)"></td>
+                <td class="px-3 py-2 font-mono" :class="cellClass(l.level,'up')" x-text="l.up_prob!=null ? (l.up_prob*100).toFixed(1)+'%' : '—'"></td>
+                <td class="px-3 py-2 font-mono" x-text="Number(l.down_target).toFixed(3)"></td>
+                <td class="px-3 py-2 font-mono" :class="cellClass(l.level,'down')" x-text="l.down_prob!=null ? (l.down_prob*100).toFixed(1)+'%' : '—'"></td>
+              </tr>
+            </template>
+            <tr x-show="!(data.breakout?.levels||[]).length"><td colspan="5" class="py-6 text-center text-slate-600 italic text-xs">Waiting for the previous candle…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="bg-[#0c2a33] rounded-lg overflow-hidden mb-8">
+      <div class="flex bg-[#12414d]">
+        <button @click="tab='active'" :class="tab==='active'?'bg-[#0c2a33] text-cyan-300':'text-slate-400'" class="px-5 py-3 font-bold uppercase text-xs">Open</button>
+        <button @click="tab='history'" :class="tab==='history'?'bg-[#0c2a33] text-cyan-300':'text-slate-400'" class="px-5 py-3 font-bold uppercase text-xs">Closed</button>
+        <button @click="tab='logs'" :class="tab==='logs'?'bg-[#0c2a33] text-cyan-300':'text-slate-400'" class="px-5 py-3 font-bold uppercase text-xs">Log</button>
+      </div>
+      <div class="p-5">
+        <div x-show="tab==='active'" class="overflow-x-auto">
+          <table class="w-full text-left text-xs sm:text-sm min-w-[560px]">
+            <thead><tr class="text-slate-500 uppercase"><th class="px-3 py-2">Window</th><th class="px-3 py-2">Type</th><th class="px-3 py-2">Barrier</th><th class="px-3 py-2">Drift</th><th class="px-3 py-2">Stake</th><th class="px-3 py-2">Payout</th><th class="px-3 py-2">Live P/L</th><th class="px-3 py-2 text-right">Status</th></tr></thead>
+            <tbody>
+              <template x-for="t in data.trading_state?.active_trades" :key="t.contract_id||t.market_id+t.contract_type">
+                <tr class="border-t border-[#1a4d5a]"><td class="px-3 py-2 font-mono" x-text="t.market_id"></td>
+                  <td class="px-3 py-2 font-bold" :class="t.contract_type==='ONETOUCH'?'text-green-400':'text-red-400'" x-text="(t.contract_type==='ONETOUCH'?'TOUCH':'NO TOUCH')+' L'+t.level+' '+t.side.toUpperCase()"></td>
+                  <td class="px-3 py-2 font-mono" x-text="t.barrier"></td>
+                  <td class="px-3 py-2 font-mono text-amber-400" :title="'vs target '+(t.target_price!=null?Number(t.target_price).toFixed(3):'—')" x-text="t.barrier_drift!=null?(t.barrier_drift>=0?'+':'')+Number(t.barrier_drift).toFixed(3):'—'"></td>
+                  <td class="px-3 py-2 font-mono" x-text="t.stake!=null?Number(t.stake).toFixed(2):'—'"></td>
+                  <td class="px-3 py-2 font-mono" x-text="t.payout!=null?Number(t.payout).toFixed(2):'—'"></td>
+                  <td class="px-3 py-2 font-mono font-bold" :class="t.live_pl>0?'text-green-400':(t.live_pl<0?'text-red-400':'text-slate-400')" x-text="t.live_pl!=null?((t.live_pl>0?'+':'')+Number(t.live_pl).toFixed(2)):'—'"></td>
+                  <td class="px-3 py-2 text-right text-amber-400 font-bold" x-text="t.status"></td></tr>
+              </template>
+              <tr x-show="!data.trading_state?.active_trades?.length"><td colspan="8" class="py-6 text-center text-slate-600 italic text-xs">No open contracts.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div x-show="tab==='history'" class="overflow-x-auto">
+          <table class="w-full text-left text-xs sm:text-sm min-w-[500px]">
+            <thead><tr class="text-slate-500 uppercase"><th class="px-3 py-2">Window</th><th class="px-3 py-2">Type</th><th class="px-3 py-2">P/L</th><th class="px-3 py-2 text-right">Settled</th></tr></thead>
+            <tbody>
+              <template x-for="t in tradeHistory" :key="t.contract_id||t.entry_time">
+                <tr class="border-t border-[#1a4d5a]"><td class="px-3 py-2 font-mono" x-text="t.market_id"></td>
+                  <td class="px-3 py-2 font-bold" :class="t.contract_type==='ONETOUCH'?'text-green-400':'text-red-400'" x-text="(t.contract_type==='ONETOUCH'?'TOUCH':'NO TOUCH')+' L'+t.level+' '+t.side.toUpperCase()"></td>
+                  <td class="px-3 py-2 font-bold font-mono" :class="t.profit_loss>0?'text-green-400':'text-red-400'" x-text="(t.profit_loss>0?'+':'')+Number(t.profit_loss).toFixed(2)"></td>
+                  <td class="px-3 py-2 text-right text-slate-500" x-text="t.exit_time?new Date(t.exit_time).toLocaleTimeString():'—'"></td></tr>
+              </template>
+              <tr x-show="!tradeHistory.length"><td colspan="4" class="py-6 text-center text-slate-600 italic text-xs">No closed contracts yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div x-show="tab==='logs'">
+          <div class="bg-black rounded p-4 h-72 overflow-y-auto font-mono text-[10px] sm:text-xs border border-[#1a4d5a]">
+            <template x-for="l in logs" :key="l"><div class="mb-1 border-b border-slate-900 pb-1" :class="l.includes('WIN')?'text-green-400':(l.includes('LOSS')||l.includes('failed')?'text-red-400':'text-slate-400')" x-text="l"></div></template>
+            <div x-show="!logs.length" class="text-slate-700 italic">Listening…</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function app(){
+      return {
+        data:{}, logs:[], tradeHistory:[], tab:'active', running:false, botBusy:false, suppress:0,
+        init(){ this.refresh(); setInterval(()=>this.refresh(),1000); setInterval(()=>this.refreshLogs(),2000); },
+        async refresh(){
+          try{
+            this.data = await (await fetch('/api/latest')).json();
+            if(!this.botBusy && Date.now()>this.suppress && this.data.trading_state?.running!=null) this.running=!!this.data.trading_state.running;
+            if(this.tab==='history') this.tradeHistory=(await (await fetch('/history')).json()).reverse();
+          }catch(e){}
+        },
+        async refreshLogs(){ if(this.tab!=='logs')return; try{ this.logs=(await (await fetch('/api/logs')).json()).reverse(); }catch(e){} },
+        async startBot(){ if(this.botBusy)return; this.botBusy=true; this.running=true; this.suppress=Date.now()+3000; try{ const d=await (await fetch('/api/start',{method:'POST'})).json(); this.running=!!d.running; }catch(e){this.running=false;} this.suppress=Date.now()+3000; this.botBusy=false; },
+        async stopBot(){ if(this.botBusy)return; this.botBusy=true; this.running=false; this.suppress=Date.now()+3000; try{ const d=await (await fetch('/api/stop',{method:'POST'})).json(); this.running=!!d.running; }catch(e){this.running=true;} this.suppress=Date.now()+3000; this.botBusy=false; },
+        fmt(m){ if(m==null)return '--:--'; const s=Math.max(0,Math.floor(m*60)); return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); },
+        hc(c){ return c==='green'?'text-green-400':(c==='red'?'text-red-400':'text-slate-500'); },
+        hl(side){ return side==='up'?'H':(side==='down'?'L':'—'); },
+        cellClass(level,side){
+          const t=data=>data && data.level===level && data.side===side;
+          if(t(this.data.breakout?.touch)) return 'bg-green-900/40 text-green-400 font-bold rounded';
+          if(t(this.data.breakout?.notouch)) return 'bg-red-900/40 text-red-400 font-bold rounded';
+          return 'text-slate-300';
+        },
+        guardText(){ const g={no_token:'not connected — add App ID + token in Settings',not_authorized:'connecting…',account_unknown:'reading account…',no_demo_account:'no demo account on this login',no_real_account:'no real account on this login',migration_pending:'Deriv account migration pending'}; return g[this.data.trading_state?.guard||'']||'connect in Settings'; },
+        entrySignal(){
+          const b = this.data.breakout;
+          if(!b) return null;
+          if(b.enter_both) return b.best || b.touch || b.notouch;
+          if(b.highest_payout) return b.best;
+          return b.touch;
+        },
+        entryModeLabel(){
+          const b = this.data.breakout || {};
+          if(b.enter_both) return 'Entry signal (both zones)';
+          if(b.highest_payout) return 'Highest-payout signal';
+          return 'Touch signal (default)';
+        }
+      }
+    }
+  </script>
+</body>
+</html>

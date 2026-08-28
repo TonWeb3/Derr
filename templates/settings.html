@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Settings — Touch/No Touch</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+    <style>[x-cloak]{display:none!important;}</style>
+</head>
+<body class="bg-[#06171d] text-slate-100 min-h-screen p-4 sm:p-8" x-data="page()" x-cloak>
+  <div class="max-w-4xl mx-auto">
+    <header class="flex justify-between items-center mb-8 gap-4">
+      <h1 class="text-2xl sm:text-3xl font-bold text-cyan-300">Settings</h1>
+      <a href="/" class="bg-[#12414d] hover:bg-slate-700 px-6 py-2 rounded font-bold">Back</a>
+    </header>
+
+    <form @submit.prevent="save" class="space-y-6">
+      <!-- account -->
+      <div class="bg-[#0c2a33] p-6 rounded-lg">
+        <h2 class="text-lg font-bold mb-4 border-b border-[#1a4d5a] pb-2">Deriv Account</h2>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Mode</label>
+            <select x-model="form.mode" class="w-full bg-[#12414d] rounded-lg p-3">
+              <option value="demo">Demo (virtual money — Deriv paper)</option>
+              <option value="live">Live (real money)</option>
+            </select>
+            <p class="text-[10px] text-slate-500 mt-2 italic">Demo binds to your Deriv <b>demo</b> account, Live to your <b>real</b> one — picked automatically, so demo mode can't fire a real trade.</p>
+          </div>
+          <div>
+            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Symbol</label>
+            <select x-model="form.trading.symbol" class="w-full bg-[#12414d] rounded-lg p-3">
+              <template x-for="s in supported" :key="s"><option :value="s" x-text="s + (s==='R_100'?' — Volatility 100':' — Volatility 75')"></option></template>
+            </select>
+          </div>
+          <div>
+            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">App ID (Native app)</label>
+            <input type="text" x-model="form.deriv.app_id" class="w-full bg-[#12414d] rounded-lg p-3" placeholder="developers.deriv.com/dashboard → Native app → App ID">
+          </div>
+          <div>
+            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Personal Access Token</label>
+            <input type="password" x-model="form.deriv.token" class="w-full bg-[#12414d] rounded-lg p-3" placeholder="pat_… (Read + Trade scopes)">
+          </div>
+          <div class="md:col-span-2 border-t border-[#1a4d5a] pt-4">
+            <div class="flex flex-col sm:flex-row gap-3 items-start sm:items-center">
+              <button type="button" @click="testToken" :disabled="testBusy" class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 font-bold py-3 px-6 rounded-lg text-sm" x-text="testBusy?'Connecting…':'Save & Connect'"></button>
+              <button type="button" @click="refreshAuth" class="text-xs text-slate-400 hover:text-white underline">refresh status</button>
+            </div>
+            <p x-show="testResult" x-transition class="text-xs mt-2 font-mono break-all" :class="testOk?'text-green-400':'text-red-400'" x-text="testResult"></p>
+            <p class="text-xs mt-2 font-mono" :class="auth.can_trade?'text-green-400':'text-amber-400'" x-text="authText()"></p>
+            <template x-if="auth.accounts && auth.accounts.length">
+              <div class="mt-2 flex flex-wrap gap-2">
+                <template x-for="a in auth.accounts" :key="a.account_id">
+                  <span class="text-[11px] font-mono px-2 py-1 rounded" :class="a.account_type==='demo'?'bg-amber-900/40 text-amber-300':'bg-emerald-900/40 text-emerald-300'"
+                        x-text="(a.account_type==='demo'?'DEMO ':'REAL ')+a.account_id+' · '+(a.currency||'')+' '+(a.balance!=null?a.balance:'')"></span>
+                </template>
+              </div>
+            </template>
+            <p class="text-[10px] text-slate-500 mt-2 italic">Register a <b>Native app</b> (PAT) at developers.deriv.com/dashboard for the App ID, then a <b>Read + Trade</b> Personal Access Token. Paste both, click Save &amp; Connect.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- risk -->
+      <div class="bg-[#0c2a33] p-6 rounded-lg">
+        <h2 class="text-lg font-bold mb-4 border-b border-[#1a4d5a] pb-2">Timeframe / Risk</h2>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div>
+            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Timeframe</label>
+            <select x-model.number="form.trading.timeframe_minutes" class="w-full bg-[#12414d] rounded-lg p-3">
+              <template x-for="tf in supportedTimeframes" :key="tf"><option :value="tf" x-text="tf+'m'"></option></template>
+            </select>
+            <p class="text-[10px] text-slate-500 mt-2 italic">The candle IS the window: on close, its colour + high/low set this window's touch/no-touch zones, and its remaining time is the contract's expiry.</p>
+          </div>
+          <div>
+            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Risk Type</label>
+            <select x-model="form.trading.risk_type" class="w-full bg-[#12414d] rounded-lg p-3">
+              <option value="percent">Percent of balance</option>
+              <option value="fixed">Fixed amount</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Risk Value</label>
+            <input type="number" step="0.01" x-model.number="form.trading.risk_value" class="w-full bg-[#12414d] rounded-lg p-3">
+          </div>
+        </div>
+        <p class="text-[10px] text-slate-500 mt-2 italic">Balance is read from your Deriv account — no fake starting balance. Each entered trade stakes the full Risk Value (no Kelly/edge scaling).</p>
+      </div>
+
+      <!-- strategy -->
+      <div class="bg-[#0c2a33] p-6 rounded-lg">
+        <h2 class="text-lg font-bold mb-4 border-b border-[#1a4d5a] pb-2">Breakout Probability</h2>
+        <p class="text-[11px] text-slate-500 mb-4 italic">Ported from the "Breakout Probability (Expo)" Pine indicator — the indicator's own math is unchanged (it tracks Number of Levels distances, spaced by Percentage Step, above/below the previous candle's high/low, conditioned on its colour, exactly like the Pine script). The bot's <b>trade pick is level 0 only</b> — the "currently running" level, i.e. the previous candle's own high/low with no distance offset. Whichever of new-high / new-low has the <b>higher</b> historical % there is the touch zone (ONETOUCH); the other is the no-touch zone (NOTOUCH). Both are priced on Deriv; by default the bot enters whichever pays more.</p>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div>
+            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Percentage Step</label>
+            <input type="number" step="0.1" min="0.1" x-model.number="form.breakout.pct_step" class="w-full bg-[#12414d] rounded-lg p-3">
+            <p class="text-[10px] text-slate-500 mt-1 italic">Spacing between the indicator's levels. Doesn't affect the level-0 trade pick — only the levels 1+ the indicator still tracks internally.</p>
+          </div>
+          <div>
+            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Number of Levels</label>
+            <input type="number" step="1" min="1" max="5" x-model.number="form.breakout.levels" class="w-full bg-[#12414d] rounded-lg p-3">
+          </div>
+          <div>
+            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Min Samples</label>
+            <input type="number" step="1" min="1" x-model.number="form.breakout.min_samples" class="w-full bg-[#12414d] rounded-lg p-3">
+            <p class="text-[10px] text-slate-500 mt-1 italic">Minimum historical bars of the active colour regime before its probabilities are trusted enough to trade.</p>
+          </div>
+        </div>
+        <div class="mt-4 pt-4 border-t border-[#1a4d5a] space-y-3">
+          <div>
+            <label class="flex items-center gap-2"><input type="checkbox" x-model="form.breakout.highest_payout" class="w-4 h-4"><span class="text-sm font-bold text-slate-300">Enter the highest-payout signal instead of touch</span></label>
+            <p class="text-[10px] text-slate-500 mt-1 italic ml-6">Off (default): always enter the touch zone (the higher-probability pick), regardless of payout. On: enter whichever of the two zones currently pays more.</p>
+          </div>
+          <label class="flex items-center gap-2"><input type="checkbox" x-model="form.breakout.enter_both" class="w-4 h-4"><span class="text-sm font-bold text-slate-300">Enter both touch AND no-touch signals</span></label>
+          <p class="text-[10px] text-slate-500 mt-1 italic ml-6">Overrides the setting above when on: enter both zones, whenever both are priced and valid.</p>
+        </div>
+      </div>
+
+      <div class="flex justify-end">
+        <button type="submit" class="bg-cyan-600 hover:bg-cyan-500 font-black py-4 px-12 rounded-xl shadow-xl">SAVE CHANGES</button>
+      </div>
+    </form>
+    <div x-show="message" x-transition x-text="message" class="fixed bottom-8 left-1/2 -translate-x-1/2 p-4 rounded-lg font-bold shadow-2xl" :class="messageType==='success'?'bg-green-600':'bg-red-600'"></div>
+  </div>
+
+  <script>
+    function page(){
+      return {
+        form:{ mode:'demo', deriv:{app_id:'',token:''},
+               trading:{symbol:'R_100',currency:'USD',timeframe_minutes:15,risk_type:'percent',risk_value:10},
+               breakout:{pct_step:1.0,levels:5,min_samples:30,highest_payout:false,enter_both:false} },
+        supported:['R_100','R_75'], supportedTimeframes:[5,15],
+        message:'', messageType:'', auth:{}, testBusy:false, testResult:'', testOk:false,
+        async init(){
+          try{ const s=await (await fetch('/api/settings')).json(); this.form=s; this.supported=s.supported_symbols||this.supported; this.supportedTimeframes=s.supported_timeframes||this.supportedTimeframes; }catch(e){}
+          await this.refreshAuth();
+        },
+        async save(){
+          try{ const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(this.form)});
+            if(r.ok){ this.message='Settings saved'; this.messageType='success'; } else throw 0;
+          }catch(e){ this.message='Error saving'; this.messageType='error'; }
+          setTimeout(()=>this.message='',3000);
+        },
+        async refreshAuth(){ try{ this.auth=await (await fetch('/api/auth-status')).json(); }catch(e){ this.auth={}; } },
+        async testToken(){
+          this.testBusy=true; this.testResult='';
+          try{
+            await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(this.form)});
+            await new Promise(r=>setTimeout(r,2500));  // give the client time to fetch accounts + OTP + connect
+            const d=await (await fetch('/api/test-connection',{method:'POST'})).json();
+            if(d.authorized){
+              this.testOk=d.can_trade;
+              this.testResult=(d.can_trade?'Active ✓  ':'Connected (guard: '+d.guard+')  ')+
+                (d.account_type==='demo'?'DEMO':'REAL')+' '+(d.account_id||'')+'  ·  balance '+(d.currency||'USD')+' '+(d.balance!=null?Number(d.balance).toFixed(2):'—')+
+                (d.migration&&d.migration!=='complete'?('  · migration '+d.migration):'');
+            } else {
+              this.testOk=false; this.testResult='Not connected — '+(d.error||d.guard||'check App ID / token / scopes');
+            }
+          }catch(e){ this.testOk=false; this.testResult='Request failed'; }
+          await this.refreshAuth();
+          this.testBusy=false;
+        },
+        authText(){
+          const a=this.auth||{};
+          if(a.can_trade) return 'Active ✓  '+(a.account_type==='demo'?'DEMO':'REAL')+' '+(a.account_id||'')+'  ·  balance '+(a.currency||'USD')+' '+(a.balance!=null?Number(a.balance).toFixed(2):'—');
+          if(a.authorized) return 'Connected but not trading — '+(a.guard||'')+(a.migration&&a.migration!=='complete'?(' (migration '+a.migration+')'):'');
+          if(a.has_token) return 'Connecting…'+(a.error?(' ('+a.error+')'):'');
+          return 'Not connected — enter App ID + Personal Access Token, then Save & Connect.';
+        }
+      }
+    }
+  </script>
+</body>
+</html>
