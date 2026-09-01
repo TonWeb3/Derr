@@ -1,5 +1,6 @@
 import os
 import json
+from typing import Dict, List
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,7 +13,19 @@ SUPPORTED_SYMBOLS = ["R_100", "R_75"]
 # becomes the contract's expiry. 1m is deliberately excluded: Deriv's Touch/No Touch
 # minimum contract duration is 2 minutes (verified live against the API), so a 1-minute
 # window can never have >= 2 minutes left in itself and would never actually trade.
+# (Rise/Fall's floor is only 15s, so 1m would be viable there — left out for now so the
+# timeframe list means the same thing in both markets.)
 SUPPORTED_TIMEFRAMES = [5, 15]
+
+# Which Deriv contract the breakout signal is traded through.
+#   "touch_no_touch" — ONETOUCH/NOTOUCH at the previous candle's high/low (barrier
+#                      contract). Both zones are priced, so HIGHEST_PAYOUT/ENTER_BOTH apply.
+#   "rise_fall"      — CALL/PUT, no barrier, settled against the contract's own ENTRY SPOT
+#                      at expiry. The level-0 pick only supplies a DIRECTION here (the Pine
+#                      indicator's own BULLISH/BEARISH bias: whichever of new-high/new-low
+#                      is likelier), so there is exactly one contract to buy and the
+#                      highest-payout / enter-both toggles do not apply.
+SUPPORTED_MARKETS = ["touch_no_touch", "rise_fall"]
 
 
 class Settings(BaseSettings):
@@ -30,10 +43,39 @@ class Settings(BaseSettings):
     SYMBOL: str = "R_100"          # R_100 | R_75 — selectable in Settings
     CURRENCY: str = "USD"
 
+    # Which contract the signal trades through (see SUPPORTED_MARKETS above).
+    MARKET: str = "touch_no_touch"
+
     POLL_INTERVAL_MS: int = 1000
 
-    # Candle size AND the Touch/No Touch expiry window (see SUPPORTED_TIMEFRAMES above).
-    TIMEFRAME_MINUTES: int = 15
+    # ── Timeframes, per market ──────────────────────────────────────────────────────
+    # Each market keeps its OWN selection, and each selection may hold one timeframe or
+    # several. With several, the bot only trades when they AGREE (multi-timeframe
+    # confluence): every selected timeframe must produce the same level-0 direction —
+    # whichever of new-high / new-low is likelier on that timeframe — or the window is
+    # skipped. A single timeframe is trivially "aligned", i.e. exactly the old behaviour.
+    #
+    # The SHORTEST selected timeframe is the BASE: its candle is the trade window, its
+    # previous candle's high/low sets the barrier, and its remaining time is the expiry.
+    # The longer ones act purely as confirmation filters. TIMEFRAME_MINUTES is kept in
+    # sync with that base so the window/expiry code has a single source of truth.
+    TIMEFRAMES: Dict[str, List[int]] = {"touch_no_touch": [15], "rise_fall": [15]}
+    TIMEFRAME_MINUTES: int = 15        # derived: min(TIMEFRAMES[MARKET])
+
+    def active_timeframes(self) -> List[int]:
+        """Selected timeframes for the active market, ascending. Never empty."""
+        tfs = [int(t) for t in (self.TIMEFRAMES.get(self.MARKET) or []) if int(t) > 0]
+        return sorted(set(tfs)) or [self.TIMEFRAME_MINUTES]
+
+    def base_timeframe(self) -> int:
+        """Shortest selected timeframe — the one that drives windows, barriers and expiry."""
+        return self.active_timeframes()[0]
+
+    def sync_base_timeframe(self) -> int:
+        """Keep TIMEFRAME_MINUTES pinned to the base so existing window/expiry code and
+        the per-market selection can never disagree."""
+        self.TIMEFRAME_MINUTES = self.base_timeframe()
+        return self.TIMEFRAME_MINUTES
 
     # Risk per trade: "percent" = RISK_VALUE% of balance; "fixed" = RISK_VALUE dollars.
     RISK_TYPE: str = "percent"
@@ -81,7 +123,23 @@ def load_settings():
                 if "symbol" in trading and trading["symbol"] in SUPPORTED_SYMBOLS:
                     base_settings.SYMBOL = trading["symbol"]
                 if "currency" in trading: base_settings.CURRENCY = trading["currency"]
-                if "timeframe_minutes" in trading: base_settings.TIMEFRAME_MINUTES = int(trading["timeframe_minutes"])
+                if "market" in trading and trading["market"] in SUPPORTED_MARKETS:
+                    base_settings.MARKET = trading["market"]
+                # Legacy single-timeframe configs are migrated to the per-market shape,
+                # so an existing config.json keeps working unchanged.
+                if "timeframe_minutes" in trading:
+                    legacy = int(trading["timeframe_minutes"])
+                    base_settings.TIMEFRAME_MINUTES = legacy
+                    base_settings.TIMEFRAMES = {m: [legacy] for m in SUPPORTED_MARKETS}
+                if isinstance(trading.get("timeframes"), dict):
+                    merged = dict(base_settings.TIMEFRAMES)
+                    for market, tfs in trading["timeframes"].items():
+                        if market not in SUPPORTED_MARKETS or not isinstance(tfs, list):
+                            continue
+                        clean = sorted({int(t) for t in tfs if int(t) in SUPPORTED_TIMEFRAMES})
+                        if clean:
+                            merged[market] = clean
+                    base_settings.TIMEFRAMES = merged
                 if "poll_interval_ms" in trading: base_settings.POLL_INTERVAL_MS = trading["poll_interval_ms"]
                 if "risk_type" in trading: base_settings.RISK_TYPE = trading["risk_type"]
                 if "risk_value" in trading: base_settings.RISK_VALUE = trading["risk_value"]
@@ -97,6 +155,7 @@ def load_settings():
         except Exception as e:
             print(f"Warning: Failed to load config.json: {e}")
 
+    base_settings.sync_base_timeframe()
     return base_settings
 
 

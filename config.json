@@ -7,13 +7,23 @@
   "trading": {
     "symbol": "R_100",
     "currency": "USD",
-    "timeframe_minutes": 5,
     "poll_interval_ms": 1000,
     "risk_type": "percent",
-    "risk_value": 10
+    "risk_value": 10.0,
+    "market": "touch_no_touch",
+    "timeframes": {
+      "touch_no_touch": [
+        5,
+        15
+      ],
+      "rise_fall": [
+        5
+      ]
+    },
+    "timeframe_minutes": 5
   },
   "breakout": {
-    "pct_step": 1,
+    "pct_step": 1.0,
     "levels": 5,
     "min_samples": 30,
     "highest_payout": false,
@@ -26,5 +36,9 @@
   "supported_timeframes": [
     5,
     15
+  ],
+  "supported_markets": [
+    "touch_no_touch",
+    "rise_fall"
   ]
 }

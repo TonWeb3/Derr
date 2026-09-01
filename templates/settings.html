@@ -64,14 +64,35 @@
 
       <!-- risk -->
       <div class="bg-[#0c2a33] p-6 rounded-lg">
-        <h2 class="text-lg font-bold mb-4 border-b border-[#1a4d5a] pb-2">Timeframe / Risk</h2>
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <h2 class="text-lg font-bold mb-4 border-b border-[#1a4d5a] pb-2">Market / Timeframe / Risk</h2>
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
           <div>
-            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Timeframe</label>
-            <select x-model.number="form.trading.timeframe_minutes" class="w-full bg-[#12414d] rounded-lg p-3">
-              <template x-for="tf in supportedTimeframes" :key="tf"><option :value="tf" x-text="tf+'m'"></option></template>
+            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Market</label>
+            <select x-model="form.trading.market" class="w-full bg-[#12414d] rounded-lg p-3">
+              <template x-for="m in supportedMarkets" :key="m"><option :value="m" x-text="marketLabel(m)"></option></template>
             </select>
-            <p class="text-[10px] text-slate-500 mt-2 italic">The candle IS the window: on close, its colour + high/low set this window's touch/no-touch zones, and its remaining time is the contract's expiry.</p>
+            <p class="text-[10px] text-slate-500 mt-2 italic" x-show="form.trading.market==='touch_no_touch'">ONETOUCH / NOTOUCH at the previous candle's high &amp; low. Both zones are priced, so the two toggles below apply.</p>
+            <p class="text-[10px] text-slate-500 mt-2 italic" x-show="form.trading.market==='rise_fall'">CALL / PUT with no barrier, settled against the contract's own entry spot. The level-0 pick only supplies a direction (highest probability), so there's a single contract to buy.</p>
+          </div>
+          <div>
+            <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Timeframes <span class="text-slate-500 normal-case font-normal">(this market)</span></label>
+            <div class="bg-[#12414d] rounded-lg p-3 space-y-2">
+              <template x-for="tf in supportedTimeframes" :key="tf">
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" class="w-4 h-4" :value="tf"
+                         :checked="marketTfs().includes(tf)" @change="toggleTf(tf)">
+                  <span class="text-sm font-mono" x-text="tf+'m'"></span>
+                  <span class="text-[10px] text-cyan-400 font-bold" x-show="tf===baseTf()">BASE</span>
+                </label>
+              </template>
+            </div>
+            <p class="text-[10px] text-slate-500 mt-2 italic" x-show="marketTfs().length<2">
+              One timeframe: its candle is the window — on close, its colour + high/low set the signal, and its remaining time is the expiry.
+            </p>
+            <p class="text-[10px] text-slate-500 mt-2 italic" x-show="marketTfs().length>1">
+              Multiple timeframes: a trade is only taken when <b>all</b> of them point the same way. The shortest (<span x-text="baseTf()+'m'"></span>) is the base — it sets the window, barrier and expiry; the longer ones only confirm direction.
+            </p>
+            <p class="text-[10px] text-amber-500 mt-1 italic" x-show="marketTfs().length===0">Select at least one timeframe.</p>
           </div>
           <div>
             <label class="block text-slate-400 text-xs mb-2 uppercase font-bold">Risk Type</label>
@@ -108,13 +129,18 @@
             <p class="text-[10px] text-slate-500 mt-1 italic">Minimum historical bars of the active colour regime before its probabilities are trusted enough to trade.</p>
           </div>
         </div>
-        <div class="mt-4 pt-4 border-t border-[#1a4d5a] space-y-3">
+        <!-- Touch/No Touch only: Rise/Fall has a single contract to buy, so there is
+             nothing for these two to choose between. -->
+        <div class="mt-4 pt-4 border-t border-[#1a4d5a] space-y-3" x-show="form.trading.market==='touch_no_touch'">
           <div>
             <label class="flex items-center gap-2"><input type="checkbox" x-model="form.breakout.highest_payout" class="w-4 h-4"><span class="text-sm font-bold text-slate-300">Enter the highest-payout signal instead of touch</span></label>
             <p class="text-[10px] text-slate-500 mt-1 italic ml-6">Off (default): always enter the touch zone (the higher-probability pick), regardless of payout. On: enter whichever of the two zones currently pays more.</p>
           </div>
           <label class="flex items-center gap-2"><input type="checkbox" x-model="form.breakout.enter_both" class="w-4 h-4"><span class="text-sm font-bold text-slate-300">Enter both touch AND no-touch signals</span></label>
           <p class="text-[10px] text-slate-500 mt-1 italic ml-6">Overrides the setting above when on: enter both zones, whenever both are priced and valid.</p>
+        </div>
+        <div class="mt-4 pt-4 border-t border-[#1a4d5a]" x-show="form.trading.market==='rise_fall'">
+          <p class="text-[11px] text-slate-500 italic">Rise/Fall always buys the single highest-probability direction — up &rarr; <b>CALL (Rise)</b>, down &rarr; <b>PUT (Fall)</b> — expiring at the end of the current candle. The highest-payout and enter-both toggles are Touch/No&nbsp;Touch-only and don't apply here.</p>
         </div>
       </div>
 
@@ -129,12 +155,34 @@
     function page(){
       return {
         form:{ mode:'demo', deriv:{app_id:'',token:''},
-               trading:{symbol:'R_100',currency:'USD',timeframe_minutes:15,risk_type:'percent',risk_value:10},
+               trading:{symbol:'R_100',currency:'USD',market:'touch_no_touch',
+                        timeframes:{touch_no_touch:[15],rise_fall:[15]},timeframe_minutes:15,
+                        risk_type:'percent',risk_value:10},
                breakout:{pct_step:1.0,levels:5,min_samples:30,highest_payout:false,enter_both:false} },
         supported:['R_100','R_75'], supportedTimeframes:[5,15],
+        supportedMarkets:['touch_no_touch','rise_fall'],
         message:'', messageType:'', auth:{}, testBusy:false, testResult:'', testOk:false,
+        marketLabel(m){ return m==='rise_fall' ? 'Rise / Fall (CALL / PUT)' : 'Touch / No Touch (ONETOUCH / NOTOUCH)'; },
+        // Timeframes are stored per market, so switching market swaps the selection.
+        marketTfs(){
+          const t = this.form.trading;
+          if(!t.timeframes) t.timeframes = {};
+          if(!Array.isArray(t.timeframes[t.market])) t.timeframes[t.market] = [];
+          return t.timeframes[t.market];
+        },
+        baseTf(){ const a = this.marketTfs(); return a.length ? Math.min(...a) : null; },
+        toggleTf(tf){
+          const a = this.marketTfs();
+          const i = a.indexOf(tf);
+          if(i >= 0){
+            if(a.length === 1) return;          // never leave a market with none selected
+            a.splice(i, 1);
+          } else {
+            a.push(tf); a.sort((x,y)=>x-y);
+          }
+        },
         async init(){
-          try{ const s=await (await fetch('/api/settings')).json(); this.form=s; this.supported=s.supported_symbols||this.supported; this.supportedTimeframes=s.supported_timeframes||this.supportedTimeframes; }catch(e){}
+          try{ const s=await (await fetch('/api/settings')).json(); this.form=s; this.supported=s.supported_symbols||this.supported; this.supportedTimeframes=s.supported_timeframes||this.supportedTimeframes; this.supportedMarkets=s.supported_markets||this.supportedMarkets; }catch(e){}
           await this.refreshAuth();
         },
         async save(){

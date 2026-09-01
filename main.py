@@ -11,11 +11,15 @@ ONETOUCH candidate at the previous candle's high or low); the other is the "no t
 zone" (a NOTOUCH candidate). Both are priced live on Deriv; by default the bot enters
 whichever pays more, or both when ENTER_BOTH_SIGNALS is on.
 
+MARKET selects the contract the signal is traded through: "touch_no_touch"
+(ONETOUCH/NOTOUCH at the previous candle's high/low) or "rise_fall" (CALL/PUT, no barrier,
+settled against the contract's own entry spot, direction = the higher-probability side).
+
 The candle timeframe IS the trade window: a candle closes -> its colour + high/low seed
-this window's zones -> the window's remaining time becomes the contract's expiry. Deriv's
-Touch/No Touch minimum duration is 2 minutes (verified live) — a 1-minute timeframe will
-seed the stats but can never actually place a trade, since its own window never has 2
-minutes left in it.
+this window's signal -> the window's remaining time becomes the contract's expiry. Every
+Deriv-side limit that gates a trade (minimum duration per contract type, minimum stake,
+maximum payout, pip size, minimum barrier distance) is FETCHED from the API at runtime
+rather than hardcoded — see bot/deriv_ws.py.
 
 demo/live only — both authorize with a Deriv token and use the ACCOUNT balance (demo =
 virtual money = Deriv's own paper trading). Every trade is a real Deriv contract; there is
@@ -24,6 +28,7 @@ breakout stats, but can't place contracts.
 """
 import asyncio
 import json
+import math
 import os
 import time
 from contextlib import asynccontextmanager
@@ -34,10 +39,11 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
-from bot.config import settings, SUPPORTED_SYMBOLS, SUPPORTED_TIMEFRAMES
+from bot.config import (settings, SUPPORTED_SYMBOLS, SUPPORTED_TIMEFRAMES,
+                        SUPPORTED_MARKETS)
 import bot.breakout as breakout
 import bot.utils as utils
-from bot.deriv_ws import DerivClient, MIN_BARRIER_PIPS, MIN_TOUCH_DURATION_MIN
+from bot.deriv_ws import DerivClient
 
 SEED_CANDLE_COUNT = 5000  # Deriv per-request candle cap; matches the Pine indicator's max_bars_back
 
@@ -70,9 +76,45 @@ templates = Jinja2Templates(directory="templates")
 deriv = DerivClient(settings.DERIV_APP_ID, settings.DERIV_TOKEN, settings.SYMBOL,
                     mode=settings.MODE)
 
-# Candles at TIMEFRAME_MINUTES granularity — each candle IS a trade window.
-candles: List[Dict[str, Any]] = []
-stats = breakout.BreakoutStats(settings.BREAKOUT_LEVELS)
+class TimeframeState:
+    """Everything tracked for ONE timeframe: its own candle series (built from the shared
+    tick stream at its own granularity) and its own BreakoutStats. The base timeframe's
+    candles double as the trade windows; the others exist purely to confirm direction."""
+
+    def __init__(self, minutes: int):
+        self.minutes = minutes
+        self.candles: List[Dict[str, Any]] = []
+        self.stats = breakout.BreakoutStats(settings.BREAKOUT_LEVELS)
+        self.seeded = False
+
+    @property
+    def prev_bar(self) -> Optional[Dict[str, Any]]:
+        """Last CLOSED candle — the reference the level-0 pick is measured against."""
+        return self.candles[-2] if len(self.candles) >= 2 else None
+
+    def signal(self) -> Dict[str, Any]:
+        """This timeframe's level-0 read: which side is likelier, and is it trustworthy."""
+        prev = self.prev_bar
+        color = breakout.bar_color(prev) if prev else None
+        up_p, down_p = self.stats.probs_up_down(0, color) if color else (None, None)
+        side = None if up_p is None else ("up" if up_p >= down_p else "down")
+        n = self.stats.sample_count(color) if color else 0
+        return {"minutes": self.minutes, "color": color, "side": side,
+                "up_prob": up_p, "down_prob": down_p, "sample_count": n,
+                "ready": side is not None and n >= settings.MIN_SAMPLES}
+
+
+# One TimeframeState per selected timeframe, keyed by minutes. The shortest is the base.
+tfs: Dict[int, TimeframeState] = {}
+
+
+def base_tf() -> TimeframeState:
+    """The execution timeframe: its candle is the window, its high/low the barrier, its
+    remaining time the expiry."""
+    base = settings.base_timeframe()
+    if base not in tfs:
+        tfs[base] = TimeframeState(base)
+    return tfs[base]
 
 state = {
     "latest_data": {},
@@ -147,50 +189,102 @@ def window_timing() -> Dict[str, float]:
             "remainingMinutes": (end - now_ms) / 60_000}
 
 
-def update_candles(spot: float) -> bool:
-    """Fold the latest spot into the forming candle; roll to a new one on each
-    TIMEFRAME_MINUTES boundary (the candle boundary IS the window boundary). Returns True
-    the instant a candle just closed, so the caller can grow the breakout stats."""
+def update_candles(spot: float) -> List[int]:
+    """Fold the latest spot into every selected timeframe's forming candle, rolling each
+    to a new one on its own boundary. Returns the timeframes (in minutes) whose candle
+    JUST closed on this tick, so the caller can grow those timeframes' breakout stats."""
     if spot is None:
-        return False
-    wms = settings.TIMEFRAME_MINUTES * 60_000
-    bucket = int(time.time() * 1000 // wms) * wms
-    if candles and candles[-1]["openTime"] == bucket:
-        c = candles[-1]
-        c["close"] = spot
-        c["high"] = max(c["high"], spot)
-        c["low"] = min(c["low"], spot)
-        return False
-    rolled = bool(candles)
-    candles.append({"openTime": bucket, "open": spot, "high": spot, "low": spot,
-                    "close": spot, "closeTime": bucket + wms - 1})
-    if len(candles) > 5000:
-        candles.pop(0)
+        return []
+    rolled: List[int] = []
+    now_ms = time.time() * 1000
+    for minutes, tf in tfs.items():
+        wms = minutes * 60_000
+        bucket = int(now_ms // wms) * wms
+        cs = tf.candles
+        if cs and cs[-1]["openTime"] == bucket:
+            c = cs[-1]
+            c["close"] = spot
+            c["high"] = max(c["high"], spot)
+            c["low"] = min(c["low"], spot)
+            continue
+        if cs:
+            rolled.append(minutes)
+        cs.append({"openTime": bucket, "open": spot, "high": spot, "low": spot,
+                   "close": spot, "closeTime": bucket + wms - 1})
+        if len(cs) > 5000:
+            cs.pop(0)
     return rolled
 
 
 _seeded_symbol: Optional[str] = None
-_seeded_timeframe: Optional[int] = None
+_seeded_signature: Optional[tuple] = None
+
+
+def _timeframe_signature() -> tuple:
+    """Identifies the current timeframe selection so the loop re-seeds when it changes
+    (including a market switch, since each market has its own set)."""
+    return (settings.MARKET, tuple(settings.active_timeframes()))
 
 
 async def seed_candles():
-    """Backfill the candle buffer + rebuild the breakout stats from Deriv history. Records
-    which symbol/timeframe were seeded so the update loop only retries until it works, and
-    re-seeds after a symbol or timeframe change."""
-    global candles, stats, _seeded_symbol, _seeded_timeframe
-    granularity = settings.TIMEFRAME_MINUTES * 60
-    seed = await deriv.fetch_seed_candles(SEED_CANDLE_COUNT, granularity)
-    if seed:
-        candles = seed
-        stats, wins, losses = breakout.seed_from_candles(candles, settings.BREAKOUT_LEVELS, settings.BREAKOUT_PCT_STEP)
-        state["backtest_wins"], state["backtest_losses"] = wins, losses
-        _seeded_symbol = settings.SYMBOL
-        _seeded_timeframe = settings.TIMEFRAME_MINUTES
-        log_message(f"Seeded {len(seed)}x {settings.TIMEFRAME_MINUTES}m candles + breakout stats "
+    """(Re)build the per-timeframe candle buffers + breakout stats from Deriv history.
+
+    Every selected timeframe for the ACTIVE market is seeded — the base one that drives
+    trading plus each confirming one — so alignment can be judged from real history the
+    moment the bot starts, not only after enough live candles have closed. Timeframes no
+    longer selected are dropped."""
+    global _seeded_symbol, _seeded_signature
+    wanted = settings.active_timeframes()
+    for stale in [m for m in tfs if m not in wanted]:
+        tfs.pop(stale, None)
+
+    ok_any = False
+    for minutes in wanted:
+        tf = tfs.get(minutes) or TimeframeState(minutes)
+        tfs[minutes] = tf
+        seed = await deriv.fetch_seed_candles(SEED_CANDLE_COUNT, minutes * 60)
+        if not seed:
+            tf.seeded = False
+            continue
+        tf.candles = seed
+        tf.stats, wins, losses = breakout.seed_from_candles(
+            seed, settings.BREAKOUT_LEVELS, settings.BREAKOUT_PCT_STEP)
+        tf.seeded = True
+        ok_any = True
+        # The WIN/LOSS panel grades the BASE timeframe's touch pick (see _backtest_summary).
+        if minutes == settings.base_timeframe():
+            state["backtest_wins"], state["backtest_losses"] = wins, losses
+        log_message(f"Seeded {len(seed)}x {minutes}m candles + breakout stats "
                     f"for {settings.SYMBOL} ({wins}W/{losses}L touch backtest)")
+
+    if ok_any:
+        _seeded_symbol = settings.SYMBOL
+        _seeded_signature = _timeframe_signature()
         return True
     log_message("Candle seed pending — retrying once connected")
     return False
+
+
+def timeframe_alignment():
+    """Multi-timeframe confluence gate.
+
+    Each selected timeframe votes with its own level-0 direction (whichever of new-high /
+    new-low is likelier on that timeframe). Returns (side, reason, signals):
+      side is "up"/"down" only when EVERY selected timeframe is ready AND agrees;
+      otherwise None with a reason ("tf_not_ready" / "tf_misaligned").
+
+    A single selected timeframe is trivially aligned — identical to the pre-MTF behaviour.
+    This only decides WHETHER to trade; which contract(s) to buy is still the market's own
+    logic (touch zone / highest payout / enter both)."""
+    signals = [tfs[m].signal() for m in sorted(tfs) if m in tfs]
+    if not signals:
+        return None, "warming_up", []
+    if not all(s["ready"] for s in signals):
+        return None, "tf_not_ready", signals
+    sides = {s["side"] for s in signals}
+    if len(sides) != 1:
+        return None, "tf_misaligned", signals
+    return sides.pop(), "aligned", signals
 
 
 def _mark_entered(window_id):
@@ -211,20 +305,56 @@ def _backtest_summary():
 
 
 def _stake_amount():
+    """Risk-based stake, clamped to the limits Deriv actually reports.
+
+    Both bounds come from proposal.validation_params (min stake, max payout) rather than
+    being hardcoded — the account's real minimum is fetched, and the payout ceiling is
+    respected by capping the stake so the quoted payout can't exceed it. Without that cap
+    a growing balance eventually produces a payout over the limit and Deriv rejects EVERY
+    trade (measured: a $9,000 stake on Rise/Fall → payout $16,697 → PayoutLimits error)."""
     bal = state["balance"]
     if bal is None or bal <= 0:
         return None
     amt = (settings.RISK_VALUE / 100.0 * bal) if settings.RISK_TYPE == "percent" else float(settings.RISK_VALUE)
-    return max(0.35, round(amt, 2))  # Deriv min stake ~0.35
+
+    if deriv.max_payout:
+        # Payout scales ~linearly with stake at a given quote, so bound the stake by
+        # max_payout / observed multiple. Use the most recent multiple we actually saw.
+        # FLOOR rather than round: rounding a capped stake up by a cent pushes the payout
+        # a cent over the limit and Deriv rejects the whole trade.
+        mult = state.get("last_payout_multiple") or 2.0
+        capped = deriv.max_payout / max(mult, 1.01)
+        if capped < amt:
+            return max(deriv.effective_min_stake(), math.floor(capped * 100) / 100)
+    return max(deriv.effective_min_stake(), round(amt, 2))
 
 
 async def price_candidates(prev_bar: Dict[str, Any], spot: float, end_ts: int, stake: float):
-    """Pick the touch zone (highest historical %) and no-touch zone (lowest %) for this
-    window and try to price both on Deriv. Always returns BOTH zones (for display), each
-    tagged `priced: bool` — a zone stays un-priced (no ask/payout) when its barrier falls
-    inside Deriv's minimum distance from spot, or Deriv rejects it, but is never dropped
-    from the result. Returns (zones, color)."""
-    touch_zone, notouch_zone, color = breakout.pick_zones(prev_bar, spot, stats)
+    """Build and price this window's candidate contract(s) for the active MARKET.
+    Returns (zones, color); every candidate is tagged `priced: bool` and is never dropped
+    from the result, so the dashboard can still show an un-priceable one.
+
+    touch_no_touch: BOTH zones — touch (highest historical %) and no-touch (lowest) — at
+        the previous candle's high/low. A zone stays un-priced when its barrier falls
+        inside Deriv's minimum distance from spot, or Deriv rejects it.
+    rise_fall: ONE candidate. The level-0 pick supplies only a direction (the indicator's
+        own bullish/bearish bias) — up -> CALL, down -> PUT — and the contract carries no
+        barrier, settling against its own entry spot."""
+    touch_zone, notouch_zone, color = breakout.pick_zones(prev_bar, spot, base_tf().stats)
+
+    if settings.MARKET == "rise_fall":
+        if touch_zone is None:
+            return [], color
+        cnd = {"type": "CALL" if touch_zone["side"] == "up" else "PUT",
+               "priced": False, "barrier": None, "distance": None, **touch_zone}
+        r = await deriv.get_proposal(cnd["type"], None, end_ts, stake)
+        if r.get("ok") and r.get("ask_price") and r.get("payout"):
+            cnd["ask_price"] = r["ask_price"]
+            cnd["payout"] = r["payout"]
+            cnd["implied"] = r["ask_price"] / r["payout"]
+            cnd["priced"] = True
+        return [cnd], color
+
     zones = []
     if touch_zone is not None:
         zones.append({"type": "ONETOUCH", "priced": False, **touch_zone})
@@ -233,48 +363,66 @@ async def price_candidates(prev_bar: Dict[str, Any], spot: float, end_ts: int, s
     if not zones:
         return [], color
 
-    min_dist = MIN_BARRIER_PIPS * (10 ** -deriv.pip_size)
-    priceable, tasks = [], []
+    # No client-side minimum-distance guess. Deriv's real minimum is DYNAMIC — measured at
+    # 14 pips for a 3m expiry, 5 at 5m, 2 at 15m on the same symbol — so a fixed constant
+    # (this used to assume 16) silently refuses barriers Deriv would happily accept. Ask
+    # Deriv instead and let it tell us: on rejection it returns the required distance in
+    # code_args, which the client records and we surface on the candidate.
+    tasks = []
     for cnd in zones:
         dist = cnd["target"] - spot
         cnd["distance"] = dist
         cnd["barrier"] = deriv.format_relative_barrier(dist)
-        if abs(dist) < min_dist:
-            continue
-        priceable.append(cnd)
         tasks.append(deriv.get_proposal(cnd["type"], cnd["barrier"], end_ts, stake))
-    if tasks:
-        results = await asyncio.gather(*tasks)
-        for cnd, r in zip(priceable, results):
-            if r.get("ok") and r.get("ask_price") and r.get("payout"):
-                cnd["ask_price"] = r["ask_price"]
-                cnd["payout"] = r["payout"]
-                cnd["implied"] = r["ask_price"] / r["payout"]
-                cnd["priced"] = True
+    results = await asyncio.gather(*tasks)
+    for cnd, r in zip(zones, results):
+        if r.get("ok") and r.get("ask_price") and r.get("payout"):
+            cnd["ask_price"] = r["ask_price"]
+            cnd["payout"] = r["payout"]
+            cnd["implied"] = r["ask_price"] / r["payout"]
+            cnd["priced"] = True
+        else:
+            cnd["reject"] = r.get("subcode") or r.get("error")
+            if r.get("required_barrier_pips") is not None:
+                cnd["required_barrier_pips"] = r["required_barrier_pips"]
     return zones, color
 
 
 async def _open_position(cnd: Dict[str, Any], window_id, end_ts: int, stake: float):
-    """Re-price `cnd` fresh right before buying — recomputing the barrier from the
-    CURRENT spot rather than reusing the display-tick barrier string. The barrier is a
-    RELATIVE offset from spot; reusing a stale offset resolves against a LATER spot when
-    Deriv processes the request, drifting the absolute barrier off `cnd["target"]` (the
-    previous candle's own high/low) by however much price moved in between. Deriv's
-    proposal response also reports the spot it actually quoted against — if that still
-    drifted from ours enough to matter, correct once more before buying."""
+    """Re-price `cnd` fresh right before buying.
+
+    Touch/No Touch: recompute the barrier from the CURRENT spot rather than reusing the
+    display-tick barrier string. The barrier is a RELATIVE offset from spot; reusing a
+    stale offset resolves against a LATER spot when Deriv processes the request, drifting
+    the absolute barrier off `cnd["target"]` (the previous candle's own high/low) by
+    however much price moved in between. Deriv's proposal response also reports the spot
+    it actually quoted against — if that still drifted from ours enough to matter, correct
+    once more before buying.
+
+    Rise/Fall: no barrier at all — the contract settles against its own entry spot — so
+    none of that applies; just re-quote and buy."""
     live_spot = deriv.get_last().get("price")
     if not live_spot:
         return "no_spot"
-    barrier = deriv.format_relative_barrier(cnd["target"] - live_spot)
-    prop = await deriv.get_proposal(cnd["type"], barrier, end_ts, stake)
-    if not prop.get("ok") or not prop.get("ask_price") or not prop.get("payout"):
-        return f"proposal_err:{prop.get('error')}"
-    quote_spot = prop.get("spot")
-    if quote_spot and abs(quote_spot - live_spot) >= (10 ** -deriv.pip_size):
-        barrier = deriv.format_relative_barrier(cnd["target"] - quote_spot)
+    is_risefall = cnd["type"] in ("CALL", "PUT")
+
+    if is_risefall:
+        barrier = None
+        prop = await deriv.get_proposal(cnd["type"], None, end_ts, stake)
+        if not prop.get("ok") or not prop.get("ask_price") or not prop.get("payout"):
+            return f"proposal_err:{prop.get('error')}"
+        quote_spot = prop.get("spot")
+    else:
+        barrier = deriv.format_relative_barrier(cnd["target"] - live_spot)
         prop = await deriv.get_proposal(cnd["type"], barrier, end_ts, stake)
         if not prop.get("ok") or not prop.get("ask_price") or not prop.get("payout"):
             return f"proposal_err:{prop.get('error')}"
+        quote_spot = prop.get("spot")
+        if quote_spot and abs(quote_spot - live_spot) >= (10 ** -deriv.pip_size):
+            barrier = deriv.format_relative_barrier(cnd["target"] - quote_spot)
+            prop = await deriv.get_proposal(cnd["type"], barrier, end_ts, stake)
+            if not prop.get("ok") or not prop.get("ask_price") or not prop.get("payout"):
+                return f"proposal_err:{prop.get('error')}"
     result = await deriv.buy(prop["id"], prop["ask_price"])
     if not result.get("ok"):
         log_message(f"BUY failed ({cnd['type']} L{cnd['level']}/{cnd['side']}): {result.get('error')}")
@@ -286,18 +434,22 @@ async def _open_position(cnd: Dict[str, Any], window_id, end_ts: int, stake: flo
     # (and a tick or two of price movement) after our own proposal quote above. Pull the
     # actual resolved barrier/entry_spot Deriv locked in rather than trusting our pre-buy
     # guess, so the recorded trade — and the drift it reveals — is honest.
+    # Rise/Fall has no barrier of its own (proposal_open_contract reports the entry spot
+    # in that field), so barrier-vs-target drift is meaningless there and stays None.
     actual_barrier, actual_entry_spot, drift = None, None, None
     st = await deriv.contract_status(contract_id)
     if st.get("ok"):
-        actual_barrier = st.get("barrier")
         actual_entry_spot = st.get("entry_spot")
-        if actual_barrier is not None:
-            drift = actual_barrier - cnd["target"]
+        if not is_risefall:
+            actual_barrier = st.get("barrier")
+            if actual_barrier is not None:
+                drift = actual_barrier - cnd["target"]
 
     trade = {
         "market_id": str(window_id), "market_slug": f"{settings.SYMBOL}-{int(window_id)}",
+        "market": settings.MARKET,
         "contract_type": cnd["type"], "level": cnd["level"], "side": cnd["side"],
-        "barrier": barrier, "target_price": cnd["target"],
+        "barrier": barrier, "target_price": None if is_risefall else cnd["target"],
         "entry_spot": actual_entry_spot if actual_entry_spot is not None else (quote_spot or live_spot),
         "actual_barrier": actual_barrier, "barrier_drift": drift,
         "hist_prob": cnd["hist_prob"], "implied": cnd.get("implied"),
@@ -309,7 +461,8 @@ async def _open_position(cnd: Dict[str, Any], window_id, end_ts: int, stake: flo
     _mark_entered(window_id)
     save_state()
     drift_note = f" [drift {drift:+.3f} vs target {cnd['target']:.3f}]" if drift is not None else ""
-    log_message(f"BUY {cnd['type']} L{cnd['level']}/{cnd['side']} ({barrier}) "
+    where = f"@{actual_entry_spot or quote_spot or live_spot}" if is_risefall else f"({barrier})"
+    log_message(f"BUY {cnd['type']} L{cnd['level']}/{cnd['side']} {where} "
                 f"stake ${stake:.2f} payout ${result.get('payout')} "
                 f"(contract {contract_id}){drift_note}")
     return "entered"
@@ -357,7 +510,7 @@ async def update_loop():
             # seed the candle buffer + stats as soon as the WS is up (retries until it
             # works); re-seeds after a symbol or timeframe change too.
             if deriv.connected and (_seeded_symbol != settings.SYMBOL
-                                    or _seeded_timeframe != settings.TIMEFRAME_MINUTES):
+                                    or _seeded_signature != _timeframe_signature()):
                 await seed_candles()
 
             spot = deriv.get_last().get("price")
@@ -369,20 +522,31 @@ async def update_loop():
             # window's first tick already break out" instead of "did the window that just
             # closed break out vs the one before it". The pair to test is the newly
             # CLOSED bar (candles[-2]) against the one before it (candles[-3]).
-            if just_closed and len(candles) >= 3:
-                # Grade the touch-zone pick BEFORE updating stats with this same pair
-                # (Pine's WIN/LOSS/Profitability panel, ported causally — see grade_touch_pick).
-                hit = breakout.grade_touch_pick(candles[-3], candles[-2], stats)
-                if hit is True:
-                    state["backtest_wins"] += 1
-                elif hit is False:
-                    state["backtest_losses"] += 1
-                stats.update(candles[-3], candles[-2], settings.BREAKOUT_PCT_STEP)
+            # Every timeframe that rolled grows its OWN stats, so each keeps voting from
+            # its own history; only the BASE one feeds the WIN/LOSS panel.
+            for minutes in just_closed:
+                tf = tfs.get(minutes)
+                if not tf or len(tf.candles) < 3:
+                    continue
+                prev2, closed = tf.candles[-3], tf.candles[-2]
+                if minutes == settings.base_timeframe():
+                    # Grade the touch-zone pick BEFORE updating stats with this same pair
+                    # (Pine's WIN/LOSS/Profitability panel, ported causally — see grade_touch_pick).
+                    hit = breakout.grade_touch_pick(prev2, closed, tf.stats)
+                    if hit is True:
+                        state["backtest_wins"] += 1
+                    elif hit is False:
+                        state["backtest_losses"] += 1
+                tf.stats.update(prev2, closed, settings.BREAKOUT_PCT_STEP)
 
             timing = window_timing()
             window_id = int(timing["startMs"])
-            prev_bar = candles[-2] if len(candles) >= 2 else None
+            prev_bar = base_tf().prev_bar
             end_ts = int(timing["endMs"] / 1000)
+
+            # Multi-timeframe confluence: every selected timeframe must agree before any
+            # trade is considered. Single timeframe = trivially aligned.
+            aligned_side, align_reason, tf_signals = timeframe_alignment()
 
             # ── Always compute + try to price BOTH zones for display, at the REAL
             # risk-based stake (falls back to a nominal $1 if the balance isn't known yet,
@@ -400,10 +564,21 @@ async def update_loop():
                 except Exception as e:
                     print(f"display pricing error: {e}")
 
+            is_risefall = settings.MARKET == "rise_fall"
             touch = next((c for c in zones if c["type"] == "ONETOUCH"), None)
             notouch = next((c for c in zones if c["type"] == "NOTOUCH"), None)
+            direction = next((c for c in zones if c["type"] in ("CALL", "PUT")), None)
             priceable = [c for c in zones if c.get("priced")]
             best = max(priceable, key=lambda c: c["payout"]) if priceable else None
+            # Remember the live payout multiple so _stake_amount can keep the stake under
+            # Deriv's fetched max-payout ceiling on the next tick.
+            if priceable:
+                mults = [c["payout"] / c["ask_price"] for c in priceable if c.get("ask_price")]
+                if mults:
+                    state["last_payout_multiple"] = max(mults)
+            # Minimum contract duration is FETCHED per contract type from contracts_for
+            # (measured: callput 15s, touchnotouch 2m) rather than hardcoded per market.
+            min_secs_left = deriv.min_duration_for("CALL" if is_risefall else "ONETOUCH")
 
             # ── Execution — separate gate, only fires while running ──
             reason = "stopped"
@@ -415,12 +590,17 @@ async def update_loop():
                 reason = "warming_up"
             elif str(window_id) in state["entered_markets"]:
                 reason = "window_done"
-            elif timing["remainingMinutes"] * 60 < MIN_TOUCH_DURATION_MIN * 60:
+            elif timing["remainingMinutes"] * 60 < min_secs_left:
                 reason = "too_late"
             elif color is None:
                 reason = "flat_prev_bar"
+            elif aligned_side is None:
+                # Multi-timeframe gate: some selected timeframe isn't ready, or they
+                # disagree. Only decides WHETHER to trade — the market's own mode logic
+                # below still decides which contract(s) to buy.
+                reason = align_reason
             else:
-                sample_n = stats.sample_count(color)
+                sample_n = base_tf().stats.sample_count(color)
                 if sample_n < settings.MIN_SAMPLES:
                     reason = f"insufficient_samples_{sample_n}_of_{settings.MIN_SAMPLES}"
                 elif not priceable:
@@ -432,11 +612,15 @@ async def update_loop():
                     if not ok:
                         reason = why
                     else:
-                        # Entry selection: ENTER_BOTH_SIGNALS wins if on (enter both zones);
-                        # else ENTER_HIGHEST_PAYOUT_SIGNAL enters whichever pays more; else
-                        # (the default) always enter the touch zone — the higher-probability
-                        # pick — regardless of payout.
-                        if settings.ENTER_BOTH_SIGNALS:
+                        # Entry selection. Rise/Fall has a single candidate (the direction),
+                        # so the payout/both toggles have nothing to choose between and are
+                        # ignored. Touch/No Touch: ENTER_BOTH_SIGNALS wins if on (enter both
+                        # zones); else ENTER_HIGHEST_PAYOUT_SIGNAL enters whichever pays
+                        # more; else (the default) always enter the touch zone — the
+                        # higher-probability pick — regardless of payout.
+                        if is_risefall:
+                            to_enter = priceable[:1]
+                        elif settings.ENTER_BOTH_SIGNALS:
                             to_enter = priceable
                         elif settings.ENTER_HIGHEST_PAYOUT_SIGNAL:
                             to_enter = [best]
@@ -445,7 +629,7 @@ async def update_loop():
                             to_enter = [touch_priceable] if touch_priceable else []
 
                         if not to_enter:
-                            reason = "touch_not_priceable"
+                            reason = "direction_not_priceable" if is_risefall else "touch_not_priceable"
                         else:
                             results = [await _open_position(c, window_id, end_ts, stake) for c in to_enter]
                             reason = "+".join(results)
@@ -471,19 +655,33 @@ async def update_loop():
                     "history_count": len(state["trade_history"]),
                     "risk": {"type": settings.RISK_TYPE, "value": settings.RISK_VALUE},
                     "timeframe_minutes": settings.TIMEFRAME_MINUTES,
+                    "market": settings.MARKET,
                 },
                 "prices": {"spot": spot},
                 "breakout": {
                     "prev_bar": prev_bar, "color": color,
                     "touch": touch, "notouch": notouch, "best": best,
-                    "levels": breakout.levels_table(prev_bar, spot, stats, 1,
+                    "direction": direction,
+                    "market": settings.MARKET,
+                    "levels": breakout.levels_table(prev_bar, spot, base_tf().stats, 1,
                                                     settings.BREAKOUT_PCT_STEP) if prev_bar else [],
                     "enter_both": settings.ENTER_BOTH_SIGNALS,
                     "highest_payout": settings.ENTER_HIGHEST_PAYOUT_SIGNAL,
+                    # Multi-timeframe confluence: each selected timeframe's own vote, and
+                    # whether they agree. base_minutes drives the window/barrier/expiry.
+                    "timeframes": tf_signals,
+                    "base_minutes": settings.base_timeframe(),
+                    "aligned_side": aligned_side,
+                    "align_reason": align_reason,
                     "reason": reason,
-                    "sample_count": stats.sample_count(color) if color else None,
+                    "sample_count": base_tf().stats.sample_count(color) if color else None,
                     "min_samples": settings.MIN_SAMPLES,
                     "backtest": _backtest_summary(),
+                    # Live limits as reported by Deriv, not assumed by us.
+                    "limits": {"min_stake": deriv.min_stake, "max_payout": deriv.max_payout,
+                               "pip_size": deriv.pip_size,
+                               "min_duration_sec": deriv.min_duration_sec or None,
+                               "min_barrier_pips": deriv.min_barrier_pips},
                 },
             }
             state["last_update_ts"] = time.time()
@@ -555,10 +753,15 @@ async def get_settings():
         "mode": settings.MODE,
         "deriv": {"app_id": settings.DERIV_APP_ID, "token": masked},
         "trading": {"symbol": settings.SYMBOL, "currency": settings.CURRENCY,
+                    "market": settings.MARKET,
+                    # Per-market timeframe sets; the shortest selected one is the base
+                    # that drives the window, barrier and expiry.
+                    "timeframes": settings.TIMEFRAMES,
                     "timeframe_minutes": settings.TIMEFRAME_MINUTES,
                     "risk_type": settings.RISK_TYPE, "risk_value": settings.RISK_VALUE},
         "supported_symbols": SUPPORTED_SYMBOLS,
         "supported_timeframes": SUPPORTED_TIMEFRAMES,
+        "supported_markets": SUPPORTED_MARKETS,
         "breakout": {"pct_step": settings.BREAKOUT_PCT_STEP, "levels": settings.BREAKOUT_LEVELS,
                      "min_samples": settings.MIN_SAMPLES,
                      "highest_payout": settings.ENTER_HIGHEST_PAYOUT_SIGNAL,
@@ -607,8 +810,21 @@ async def post_settings(new: Dict[str, Any]):
         t = new["trading"]
         if t.get("symbol") in SUPPORTED_SYMBOLS:
             settings.SYMBOL = t["symbol"]
-        if "timeframe_minutes" in t:
-            settings.TIMEFRAME_MINUTES = max(1, int(t["timeframe_minutes"]))
+        if t.get("market") in SUPPORTED_MARKETS:
+            settings.MARKET = t["market"]
+        if isinstance(t.get("timeframes"), dict):
+            merged = dict(settings.TIMEFRAMES)
+            for market, tf_list in t["timeframes"].items():
+                if market not in SUPPORTED_MARKETS or not isinstance(tf_list, list):
+                    continue
+                clean = sorted({int(x) for x in tf_list if int(x) in SUPPORTED_TIMEFRAMES})
+                if clean:                      # refuse to leave a market with none selected
+                    merged[market] = clean
+            settings.TIMEFRAMES = merged
+        elif "timeframe_minutes" in t:         # legacy single-timeframe payload
+            legacy = max(1, int(t["timeframe_minutes"]))
+            settings.TIMEFRAMES = {m: [legacy] for m in SUPPORTED_MARKETS}
+        settings.sync_base_timeframe()
         settings.RISK_TYPE = t.get("risk_type", settings.RISK_TYPE)
         settings.RISK_VALUE = float(t.get("risk_value", settings.RISK_VALUE))
     if "breakout" in new:
@@ -633,9 +849,12 @@ async def post_settings(new: Dict[str, Any]):
     # re-seed candles + stats on a symbol/timeframe change, or re-seed stats alone if the
     # breakout step/level count changed (counts written under a different step size or
     # level count would otherwise mix inconsistently within the same running totals).
-    if settings.SYMBOL != old_symbol or settings.TIMEFRAME_MINUTES != old_tf:
-        candles.clear()
+    if settings.SYMBOL != old_symbol or _timeframe_signature() != _seeded_signature:
+        # A symbol change invalidates every timeframe's candles; a timeframe/market change
+        # is handled inside seed_candles(), which rebuilds the selected set and drops the rest.
         if settings.SYMBOL != old_symbol:
+            for tf in tfs.values():
+                tf.candles.clear()
             await asyncio.sleep(1.5)
         await seed_candles()
     elif settings.BREAKOUT_PCT_STEP != old_pct_step or settings.BREAKOUT_LEVELS != old_levels:

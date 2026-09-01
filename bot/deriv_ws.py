@@ -22,10 +22,14 @@ contract_type is ONETOUCH/NOTOUCH — NOT renamed on the new platform. `contract
 rejects a `currency` param on the new platform (legacy examples that pass one will 400).
 For the intraday variant (the one this bot uses) the barrier is RELATIVE to the entry
 spot, e.g. "+12.34"/"-12.34" — see format_relative_barrier(). Deriv enforces a minimum
-contract duration (MIN_TOUCH_DURATION_MIN) and a minimum barrier distance from spot
-(MIN_BARRIER_PIPS, in pip_size units) below which `proposal` is rejected outright.
+contract duration and a minimum barrier distance from spot below which `proposal` is
+rejected. BOTH are fetched, never assumed: durations come from contracts_for, stake/payout
+limits from proposal.validation_params, pip size from active_symbols + ticks, and the
+minimum barrier distance is learned from Deriv's own InvalidBarrierForSpot error (it is
+dynamic — 14 pips at a 3m expiry, 5 at 5m, 2 at 15m on the same symbol).
 """
 import asyncio
+import math
 import json
 import time
 from typing import Any, Dict, List, Optional
@@ -34,9 +38,32 @@ import aiohttp
 
 REST_BASE = "https://api.derivws.com/trading/v1"
 
-# Deriv-side constants for intraday Touch/No Touch, verified live (not documented):
-MIN_TOUCH_DURATION_MIN = 2   # "Trading is not offered for this duration" below this
-MIN_BARRIER_PIPS = 16        # "Barrier must be at least 16 pips away from the spot" below this
+# Fallbacks ONLY — every one of these is fetched from the API at runtime (contracts_for
+# for durations, proposal.validation_params for stake/payout limits, active_symbols +
+# ticks for pip size). They exist so the bot behaves sanely in the seconds before the
+# first fetch lands, and are replaced as soon as it does. Do not treat them as truth:
+# the real minimum barrier distance in particular is DYNAMIC — measured live at 14 pips
+# for a 3m expiry, 5 pips at 5m and 2 pips at 15m on the same symbol — so it is only ever
+# learned from Deriv's own InvalidBarrierForSpot error, never assumed.
+FALLBACK_TOUCH_DURATION_SEC = 120
+FALLBACK_RISEFALL_DURATION_SEC = 15
+FALLBACK_MIN_STAKE = 0.35
+
+# Contract types grouped by the market they belong to.
+TOUCH_TYPES = ("ONETOUCH", "NOTOUCH")
+RISEFALL_TYPES = ("CALL", "PUT")
+
+
+def _duration_to_seconds(text: Optional[str]) -> Optional[int]:
+    """Parse contracts_for's duration strings ('15s', '2m', '1d', '365d') to seconds."""
+    if not text:
+        return None
+    unit = text[-1]
+    try:
+        n = int(text[:-1])
+    except ValueError:
+        return None
+    return n * {"t": 2, "s": 1, "m": 60, "h": 3600, "d": 86400}.get(unit, 0) or None
 
 
 class DerivClient:
@@ -56,7 +83,19 @@ class DerivClient:
 
         self.last_price: Optional[float] = None
         self.last_ts: Optional[float] = None
-        self.pip_size: int = 2           # decimal places for prices/barriers (from ticks)
+        # Decimal places for prices/barriers. NOTE the two API sources disagree in units:
+        # the tick stream sends a decimal COUNT (2 for R_100, 4 for R_75) while
+        # active_symbols sends a VALUE (0.01 / 0.0001). Both are normalised to a count
+        # here. Seeded from active_symbols at connect so it is right before the first tick
+        # (the old hardcoded 2 was simply wrong for R_75).
+        self.pip_size: int = 2
+
+        # Limits fetched from Deriv rather than assumed — see the module header.
+        self.min_duration_sec: Dict[str, int] = {}   # contract_type -> min seconds (contracts_for)
+        self.max_duration_sec: Dict[str, int] = {}   # contract_type -> max seconds (contracts_for)
+        self.min_stake: Optional[float] = None       # proposal.validation_params.stake.min
+        self.max_payout: Optional[float] = None      # proposal.validation_params.payout.max
+        self.min_barrier_pips: Optional[int] = None  # learned from InvalidBarrierForSpot errors
         self.balance: Optional[float] = None
         self.currency: str = "USD"
 
@@ -168,6 +207,8 @@ class DerivClient:
                     print(f"Deriv new-API connected: {self.account_id} ({self.account_type}) {self.symbol}")
                     await self._send({"ticks": self.symbol, "subscribe": 1}, wait=False)
                     await self._send({"balance": 1, "subscribe": 1}, wait=False)
+                    # Pull the real per-symbol limits up front rather than assuming them.
+                    asyncio.create_task(self._refresh_limits())
                     async for msg in ws:
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             self._dispatch(json.loads(msg.data))
@@ -243,8 +284,9 @@ class DerivClient:
         fut = self._pending.get(rid) if rid is not None else None
         if fut is not None and not fut.done():
             if "error" in data:
-                fut.set_exception(DerivError(data["error"].get("code"),
-                                             data["error"].get("message")))
+                err = data["error"] or {}
+                fut.set_exception(DerivError(err.get("code"), err.get("message"),
+                                             err.get("subcode"), err.get("code_args")))
             else:
                 fut.set_result(data)
 
@@ -257,6 +299,88 @@ class DerivClient:
         or "-12.34" (buy rejects extra decimals). Required format for intraday Touch/No
         Touch contracts."""
         return f"{distance:+.{self.pip_size}f}"
+
+    async def _refresh_limits(self):
+        """Fetch symbol info + contract durations once the socket is up. Runs detached so a
+        slow/failed fetch can never block the price stream; the fallbacks cover the gap."""
+        try:
+            await self.fetch_symbol_info()
+            await self.fetch_contract_limits()
+            print(f"Deriv limits for {self.symbol}: pip_size={self.pip_size} "
+                  f"min_duration={self.min_duration_sec}")
+        except Exception as e:
+            self.last_error = f"limits: {e}"
+
+    async def fetch_contract_limits(self) -> Dict[str, Any]:
+        """Fetch this symbol's real intraday min/max contract durations from Deriv's own
+        contracts_for, instead of hardcoding them. Measured live: callput 15s..1d,
+        touchnotouch 2m..1d — but they are per-symbol and can change, so we ask."""
+        try:
+            resp = await self._send({"contracts_for": self.symbol})
+            for a in (resp.get("contracts_for", {}).get("available") or []):
+                if a.get("expiry_type") != "intraday":
+                    continue
+                ct = a.get("contract_type")
+                if ct not in TOUCH_TYPES + RISEFALL_TYPES:
+                    continue
+                lo = _duration_to_seconds(a.get("min_contract_duration"))
+                hi = _duration_to_seconds(a.get("max_contract_duration"))
+                if lo:
+                    self.min_duration_sec[ct] = lo
+                if hi:
+                    self.max_duration_sec[ct] = hi
+            return {"ok": True, "min": dict(self.min_duration_sec), "max": dict(self.max_duration_sec)}
+        except Exception as e:
+            self.last_error = f"contracts_for: {e}"
+            return {"ok": False, "error": str(e)}
+
+    async def fetch_symbol_info(self) -> Dict[str, Any]:
+        """Seed pip_size from active_symbols so barriers are formatted correctly before the
+        first tick arrives. active_symbols reports pip_size as a VALUE (0.01) whereas ticks
+        report a decimal COUNT (2) — normalise to the count used everywhere else."""
+        try:
+            resp = await self._send({"active_symbols": "brief"})
+            for x in (resp.get("active_symbols") or []):
+                if x.get("underlying_symbol") != self.symbol:
+                    continue
+                pv = x.get("pip_size")
+                if isinstance(pv, (int, float)) and 0 < pv < 1:
+                    self.pip_size = max(0, round(-math.log10(pv)))
+                elif pv is not None:
+                    self.pip_size = int(pv)
+                return {"ok": True, "pip_size": self.pip_size,
+                        "open": x.get("exchange_is_open"),
+                        "suspended": x.get("is_trading_suspended")}
+            return {"ok": False, "error": "symbol not in active_symbols"}
+        except Exception as e:
+            self.last_error = f"active_symbols: {e}"
+            return {"ok": False, "error": str(e)}
+
+    def min_duration_for(self, contract_type: str) -> int:
+        """Fetched minimum duration for a contract type, with a fallback only until the
+        contracts_for fetch lands."""
+        if contract_type in self.min_duration_sec:
+            return self.min_duration_sec[contract_type]
+        return (FALLBACK_RISEFALL_DURATION_SEC if contract_type in RISEFALL_TYPES
+                else FALLBACK_TOUCH_DURATION_SEC)
+
+    def effective_min_stake(self) -> float:
+        return self.min_stake if self.min_stake is not None else FALLBACK_MIN_STAKE
+
+    def _absorb_validation_params(self, p: Dict[str, Any]):
+        """Deriv returns the account's real stake/payout limits on every proposal; keep
+        them rather than hardcoding 0.35 / 10000."""
+        vp = p.get("validation_params") or {}
+        mn = (vp.get("stake") or {}).get("min")
+        mx = (vp.get("payout") or {}).get("max")
+        if mn is not None:
+            v = _f(mn)
+            if v:
+                self.min_stake = v
+        if mx is not None:
+            v = _f(mx)
+            if v:
+                self.max_payout = v
 
     async def fetch_seed_candles(self, count: int = 240, granularity: int = 60):
         try:
@@ -274,12 +398,19 @@ class DerivClient:
             return []
 
     # ── trading ──────────────────────────────────────────────────────────────────
-    async def get_proposal(self, contract_type: str, barrier: str, date_expiry: int,
+    async def get_proposal(self, contract_type: str, barrier: Optional[str], date_expiry: int,
                            amount: float, currency: Optional[str] = None) -> Dict[str, Any]:
-        """Price a contract. contract_type = 'ONETOUCH'/'NOTOUCH' (or legacy 'HIGHER'/'LOWER').
-        `barrier` is a preformatted string — for Touch/No Touch, a signed relative offset
-        from entry spot (see format_relative_barrier). date_expiry = contract end (unix s),
-        must leave >= MIN_TOUCH_DURATION_MIN minutes. Returns {ok, id, ask_price, payout, spot}."""
+        """Price a contract. Returns {ok, id, ask_price, payout, spot}.
+
+        contract_type:
+          'ONETOUCH'/'NOTOUCH' — Touch/No Touch. `barrier` is REQUIRED: a signed relative
+              offset from entry spot (see format_relative_barrier). Min duration and min
+              barrier distance are fetched — see min_duration_for()/min_barrier_pips.
+          'CALL'/'PUT'         — Rise/Fall. `barrier` MUST be None: the contract settles
+              against its own entry spot, and sending a barrier turns it into a
+              Higher/Lower instead. Min duration fetched via min_duration_for().
+
+        date_expiry = contract end (unix s)."""
         req = {
             "proposal": 1,
             "amount": round(float(amount), 2),
@@ -288,16 +419,30 @@ class DerivClient:
             "currency": currency or self.currency or "USD",
             "underlying_symbol": self.symbol,
             "date_expiry": int(date_expiry),
-            "barrier": barrier,
         }
+        if barrier is not None:
+            req["barrier"] = barrier
         try:
             resp = await self._send(req)
             p = resp.get("proposal", {})
+            self._absorb_validation_params(p)   # real stake/payout limits, straight from Deriv
             return {"ok": True, "id": p.get("id"),
                     "ask_price": _f(p.get("ask_price")), "payout": _f(p.get("payout")),
-                    "spot": _f(p.get("spot"))}
+                    "spot": _f(p.get("spot")),
+                    "max_payout": self.max_payout, "min_stake": self.min_stake}
         except DerivError as e:
-            return {"ok": False, "error": f"{e.code}: {e.message}"}
+            # "Barrier must be at least N pips away from the spot" — N is dynamic (varies
+            # with time to expiry) and Deriv hands it to us in code_args. Learn it instead
+            # of guessing a constant, and report it so the caller can show/act on it.
+            required = None
+            if e.subcode == "InvalidBarrierForSpot" and e.code_args:
+                try:
+                    required = int(e.code_args[0])
+                    self.min_barrier_pips = required
+                except (TypeError, ValueError, IndexError):
+                    pass
+            return {"ok": False, "error": f"{e.code}: {e.message}",
+                    "subcode": e.subcode, "required_barrier_pips": required}
         except Exception as e:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
@@ -358,7 +503,14 @@ def _f(v) -> Optional[float]:
 
 
 class DerivError(Exception):
-    def __init__(self, code, message):
+    """Deriv's errors carry machine-readable detail beyond the message — `subcode`
+    (e.g. "InvalidBarrierForSpot", "PayoutLimits") and `code_args` (e.g. [13] = the
+    minimum barrier distance in pips). Both are kept so callers can react to the real
+    limit Deriv enforces rather than parsing prose or hardcoding a guess."""
+
+    def __init__(self, code, message, subcode=None, code_args=None):
         self.code = code
         self.message = message
+        self.subcode = subcode
+        self.code_args = code_args or []
         super().__init__(f"{code}: {message}")

@@ -15,7 +15,8 @@
   <div class="max-w-6xl mx-auto">
     <header class="flex flex-col sm:flex-row justify-between items-center mb-6 gap-4">
       <h1 class="text-2xl sm:text-3xl font-bold text-cyan-300">
-        Touch/No Touch <span class="text-slate-500 text-lg" x-text="'· ' + (data.trading_state?.symbol || 'R_100') + ' · ' + (data.trading_state?.timeframe_minutes||'') + 'm'"></span>
+        <span x-text="isRiseFall() ? 'Rise/Fall' : 'Touch/No Touch'"></span>
+        <span class="text-slate-500 text-lg" x-text="'· ' + (data.trading_state?.symbol || 'R_100') + ' · ' + (data.trading_state?.timeframe_minutes||'') + 'm'"></span>
       </h1>
       <div class="flex flex-wrap gap-2 sm:gap-4 items-center">
         <div class="flex items-center text-[10px] sm:text-xs gap-2">
@@ -58,15 +59,34 @@
 
     <div class="bg-[#0c2a33] p-6 rounded-lg mb-6 text-center border-t-2 border-cyan-400">
       <p class="text-slate-400 uppercase tracking-widest mb-3 text-xs" x-text="entryModeLabel()"></p>
-      <div class="text-3xl sm:text-5xl font-black mb-1"
-           :class="entrySignal() ? (entrySignal().type==='ONETOUCH'?'text-green-500':'text-red-500') : 'text-slate-600'">
-        <span x-text="entrySignal() ? (entrySignal().type==='ONETOUCH'?'TOUCH ↕':'NO TOUCH ⊘') + ' L'+entrySignal().level+' '+entrySignal().side.toUpperCase() : 'NO SIGNAL'"></span>
+      <div class="text-3xl sm:text-5xl font-black mb-1" :class="signalClass(entrySignal())">
+        <span x-text="signalText(entrySignal())"></span>
       </div>
       <p class="text-[10px] uppercase text-slate-400 font-bold" x-text="data.breakout?.reason || '—'"></p>
-      <p class="text-[10px] text-slate-500 mt-1" x-show="data.breakout?.enter_both">Enter-both mode: both zones are traded when priced, regardless of probability or payout.</p>
-      <p class="text-[10px] text-slate-500 mt-1" x-show="!data.breakout?.enter_both && data.breakout?.highest_payout">Highest-payout mode: entering whichever zone currently pays more.</p>
-      <p class="text-[10px] text-slate-500 mt-1" x-show="!data.breakout?.enter_both && !data.breakout?.highest_payout">Default mode: always entering the touch zone (highest probability), regardless of payout.</p>
+      <p class="text-[10px] text-slate-500 mt-1" x-show="isRiseFall()">Rise/Fall: single contract on the highest-probability direction, no barrier — settles against its own entry spot at the end of this candle.</p>
+      <p class="text-[10px] text-slate-500 mt-1" x-show="!isRiseFall() && data.breakout?.enter_both">Enter-both mode: both zones are traded when priced, regardless of probability or payout.</p>
+      <p class="text-[10px] text-slate-500 mt-1" x-show="!isRiseFall() && !data.breakout?.enter_both && data.breakout?.highest_payout">Highest-payout mode: entering whichever zone currently pays more.</p>
+      <p class="text-[10px] text-slate-500 mt-1" x-show="!isRiseFall() && !data.breakout?.enter_both && !data.breakout?.highest_payout">Default mode: always entering the touch zone (highest probability), regardless of payout.</p>
       <p class="text-[10px] text-slate-500 mt-1">Sample size: <span x-text="data.breakout?.sample_count ?? '—'"></span> / min <span x-text="data.breakout?.min_samples ?? '—'"></span> bars of the current colour regime.</p>
+
+      <!-- Multi-timeframe confluence: each selected timeframe's own vote. -->
+      <div class="mt-4 pt-3 border-t border-[#1a4d5a]" x-show="(data.breakout?.timeframes||[]).length">
+        <div class="flex flex-wrap items-center justify-center gap-2">
+          <template x-for="t in (data.breakout?.timeframes||[])" :key="t.minutes">
+            <span class="px-2 py-1 rounded font-mono text-[11px] border"
+                  :class="!t.ready ? 'border-slate-700 text-slate-500'
+                          : (t.side==='up' ? 'border-green-700 bg-green-900/30 text-green-400'
+                                           : 'border-red-700 bg-red-900/30 text-red-400')">
+              <span x-text="t.minutes+'m'"></span>
+              <span x-show="t.minutes===data.breakout?.base_minutes" class="text-cyan-400">·base</span>
+              <span x-text="t.ready ? ' '+(t.side==='up'?'↑':'↓')+' '+(t.up_prob!=null ? ((t.side==='up'?t.up_prob:t.down_prob)*100).toFixed(0)+'%' : '') : ' —'"></span>
+            </span>
+          </template>
+          <span class="px-2 py-1 rounded text-[11px] font-bold"
+                :class="data.breakout?.aligned_side ? 'bg-cyan-900/40 text-cyan-300' : 'bg-slate-800 text-slate-400'"
+                x-text="alignText()"></span>
+        </div>
+      </div>
     </div>
 
     <div class="bg-[#0c2a33] rounded-lg mb-6 overflow-hidden border border-[#1a4d5a]">
@@ -86,7 +106,24 @@
       </div>
     </div>
 
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
+    <!-- Rise/Fall: one contract, no barrier — a single direction panel replaces the two zone panels. -->
+    <div class="bg-[#0c2a33] p-5 rounded-lg mb-6" x-show="isRiseFall()">
+      <h3 class="text-lg font-bold mb-4 border-b border-[#1a4d5a] pb-2">Direction <span class="text-slate-500 text-xs font-normal">(highest %)</span></h3>
+      <template x-if="data.breakout?.direction">
+        <div class="space-y-2 text-sm">
+          <p x-show="!data.breakout.direction.priced" class="text-[10px] text-amber-500 italic">Not currently priceable (Deriv rejected the quote).</p>
+          <div class="flex justify-between"><span class="text-slate-400">Contract</span><span class="font-mono font-bold" :class="signalClass(data.breakout.direction)" x-text="signalText(data.breakout.direction)+' ('+data.breakout.direction.type+')'"></span></div>
+          <div class="flex justify-between"><span class="text-slate-400">Historical %</span><span class="font-mono" x-text="(data.breakout.direction.hist_prob*100).toFixed(1)+'%'"></span></div>
+          <div class="flex justify-between"><span class="text-slate-400">Reference (<span x-text="hl(data.breakout.direction.side)"></span>)</span><span class="font-mono" x-text="Number(data.breakout.direction.target).toFixed(3)"></span></div>
+          <div class="flex justify-between"><span class="text-slate-400">Deriv implied</span><span class="font-mono" x-text="data.breakout.direction.implied!=null ? (data.breakout.direction.implied*100).toFixed(0)+'¢' : '—'"></span></div>
+          <div class="flex justify-between"><span class="text-slate-400">Payout ($)</span><span class="font-mono" :class="signalClass(data.breakout.direction)" x-text="data.breakout.direction.payout!=null ? '$'+Number(data.breakout.direction.payout).toFixed(2) : '—'"></span></div>
+          <p class="text-[10px] text-slate-500 italic pt-1">No barrier — settles against the contract's own entry spot at expiry. The reference level above is only what set the direction, not a barrier.</p>
+        </div>
+      </template>
+      <p x-show="!data.breakout?.direction" class="text-slate-600 italic text-sm">Waiting for the previous candle…</p>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6" x-show="!isRiseFall()">
       <div class="bg-[#0c2a33] p-5 rounded-lg">
         <h3 class="text-lg font-bold mb-4 border-b border-[#1a4d5a] pb-2">Touch zone <span class="text-slate-500 text-xs font-normal">(highest %)</span></h3>
         <template x-if="data.breakout?.touch">
@@ -153,7 +190,7 @@
             <tbody>
               <template x-for="t in data.trading_state?.active_trades" :key="t.contract_id||t.market_id+t.contract_type">
                 <tr class="border-t border-[#1a4d5a]"><td class="px-3 py-2 font-mono" x-text="t.market_id"></td>
-                  <td class="px-3 py-2 font-bold" :class="t.contract_type==='ONETOUCH'?'text-green-400':'text-red-400'" x-text="(t.contract_type==='ONETOUCH'?'TOUCH':'NO TOUCH')+' L'+t.level+' '+t.side.toUpperCase()"></td>
+                  <td class="px-3 py-2 font-bold" :class="signalClass(t)" x-text="tradeLabel(t)"></td>
                   <td class="px-3 py-2 font-mono" x-text="t.barrier"></td>
                   <td class="px-3 py-2 font-mono text-amber-400" :title="'vs target '+(t.target_price!=null?Number(t.target_price).toFixed(3):'—')" x-text="t.barrier_drift!=null?(t.barrier_drift>=0?'+':'')+Number(t.barrier_drift).toFixed(3):'—'"></td>
                   <td class="px-3 py-2 font-mono" x-text="t.stake!=null?Number(t.stake).toFixed(2):'—'"></td>
@@ -171,7 +208,7 @@
             <tbody>
               <template x-for="t in tradeHistory" :key="t.contract_id||t.entry_time">
                 <tr class="border-t border-[#1a4d5a]"><td class="px-3 py-2 font-mono" x-text="t.market_id"></td>
-                  <td class="px-3 py-2 font-bold" :class="t.contract_type==='ONETOUCH'?'text-green-400':'text-red-400'" x-text="(t.contract_type==='ONETOUCH'?'TOUCH':'NO TOUCH')+' L'+t.level+' '+t.side.toUpperCase()"></td>
+                  <td class="px-3 py-2 font-bold" :class="signalClass(t)" x-text="tradeLabel(t)"></td>
                   <td class="px-3 py-2 font-bold font-mono" :class="t.profit_loss>0?'text-green-400':'text-red-400'" x-text="(t.profit_loss>0?'+':'')+Number(t.profit_loss).toFixed(2)"></td>
                   <td class="px-3 py-2 text-right text-slate-500" x-text="t.exit_time?new Date(t.exit_time).toLocaleTimeString():'—'"></td></tr>
               </template>
@@ -214,18 +251,48 @@
           return 'text-slate-300';
         },
         guardText(){ const g={no_token:'not connected — add App ID + token in Settings',not_authorized:'connecting…',account_unknown:'reading account…',no_demo_account:'no demo account on this login',no_real_account:'no real account on this login',migration_pending:'Deriv account migration pending'}; return g[this.data.trading_state?.guard||'']||'connect in Settings'; },
+        isRiseFall(){ return this.data.breakout?.market === 'rise_fall'; },
+        alignText(){
+          const b = this.data.breakout || {};
+          const n = (b.timeframes || []).length;
+          if(b.aligned_side) return n > 1 ? 'ALIGNED '+(b.aligned_side==='up'?'↑':'↓') : 'SINGLE TF';
+          if(b.align_reason === 'tf_misaligned') return 'NOT ALIGNED';
+          if(b.align_reason === 'tf_not_ready')  return 'TF NOT READY';
+          return '—';
+        },
         entrySignal(){
           const b = this.data.breakout;
           if(!b) return null;
+          if(b.market === 'rise_fall') return b.direction;
           if(b.enter_both) return b.best || b.touch || b.notouch;
           if(b.highest_payout) return b.best;
           return b.touch;
         },
         entryModeLabel(){
           const b = this.data.breakout || {};
+          if(b.market === 'rise_fall') return 'Rise / Fall direction (highest probability)';
           if(b.enter_both) return 'Entry signal (both zones)';
           if(b.highest_payout) return 'Highest-payout signal';
           return 'Touch signal (default)';
+        },
+        signalText(z){
+          if(!z) return 'NO SIGNAL';
+          if(z.type === 'CALL') return 'RISE ↑';
+          if(z.type === 'PUT')  return 'FALL ↓';
+          return (z.type==='ONETOUCH' ? 'TOUCH ↕' : 'NO TOUCH ⊘') + ' L'+z.level+' '+z.side.toUpperCase();
+        },
+        signalClass(z){
+          if(!z) return 'text-slate-600';
+          if(z.type === 'CALL' || z.type === 'ONETOUCH') return 'text-green-400';
+          return 'text-red-400';
+        },
+        tradeLabel(t){
+          if(!t) return '—';
+          if(t.contract_type === 'CALL') return 'RISE ↑';
+          if(t.contract_type === 'PUT')  return 'FALL ↓';
+          const side = t.side ? ' '+t.side.toUpperCase() : '';
+          const lvl  = t.level != null ? ' L'+t.level : '';
+          return (t.contract_type==='ONETOUCH' ? 'TOUCH' : 'NO TOUCH')+lvl+side;
         }
       }
     }
